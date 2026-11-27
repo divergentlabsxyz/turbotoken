@@ -1,0 +1,47 @@
+[package]
+name = "turbotoken"
+version = "0.1.0"
+edition = "2024"
+description = "A very fast byte-level BPE tokenizer with SIMD bit-parallel pre-tokenization"
+readme = "README.md"
+repository = "https://github.com/divergentlabsxyz/turbotoken"
+license = "Apache-2.0"
+keywords = ["tokenizer", "bpe", "tiktoken", "simd", "llm"]
+categories = ["text-processing", "algorithms"]
+exclude = ["/data", "/bench", "/python", "/*.profraw"]
+
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]
+
+[dependencies]
+memchr = "2"
+simdutf8 = "0.1"
+rayon = { version = "1", optional = true }
+
+[build-dependencies]
+regex-syntax = "0.8"
+
+[workspace]
+members = ["bench", "python"]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = "line-tables-only"
+
+[profile.bench]
+inherits = "release"
+
+[dev-dependencies]
+fancy-regex = "0.20.2"
+memchr = "2"
+rayon = "1"
+tiktoken-rs = "0.12.1"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tt_stats)'] }

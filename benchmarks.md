@@ -1,0 +1,156 @@
+# Benchmarks: turbotoken vs gigatoken vs HF tokenizers
+
+GPT-2 (`r50k_base`) encoding throughput, measured 2026-11-27.
+
+## Summary
+
+- **vs gigatoken:** turbotoken is faster in 13 of 14 comparisons. It is 1.26–2.5× faster with all threads on both machines, and 1.07–1.13× faster single-threaded on Apple Silicon. Single-threaded on the Xeon, the two are tied (0.96× cold, 0.98× warm).
+- **vs HF tokenizers:** turbotoken is 82–152× faster on cold passes and 135–220× faster on warm ones, on both machines and with any thread count. HF reaches 36–65 MB/s with all cores and 3–8 MB/s on one thread.
+- **Python bindings:** going through the new bindings (`python/`) costs nothing measurable single-threaded or on the Mac. On the B300 with all threads it is about 5% slower than the Rust API; see [Python bindings](#python-bindings).
+
+Every library produced tokens identical to turbotoken's on the first 20,000 documents in every run.
+
+## Setup
+
+| | B300 box | Mac |
+|---|---|---|
+| CPU | Intel Xeon 6776P, 12 cores / 24 threads | Apple M5 Pro, 15 cores |
+| OS | Ubuntu 24.04, Linux 6.11 | macOS 26.3.1 |
+| Rust | 1.100.1 | 1.98.0 |
+| gigatoken | 0.11.0 | 0.11.0 |
+| HF tokenizers | 0.23.3 | 0.23.3 |
+| Threads | 24 | 15 |
+
+The GPU on the B300 box plays no part in these runs: both libraries run on the CPU.
+
+### Workload
+
+Each run copies `gigatoken bench FILE --doc-separator "<|endoftext|>"`. The whole file is read into memory first. Each timed pass then validates UTF-8, splits the text on `<|endoftext|>` and encodes every document into one flat token array. Throughput is input bytes divided by wall time for the pass.
+
+- **Cold** is the first pass in a fresh process, with empty caches.
+- **Warm** covers every later pass in the same process.
+
+### Method
+
+[`bench/vs_gigatoken.py`](bench/vs_gigatoken.py) starts a fresh process for each library in each round and rotates which library goes first, so background load hits all of them equally. Tables report the median over rounds, with the best round in brackets. Before timing, it checks that every library gives byte-identical tokens to turbotoken on the first 20,000 documents.
+
+How each library is driven:
+
+- **turbotoken:** the Rust `owt` example calls `encode_docs_parallel_bytes`.
+- **gigatoken:** its Python API, `encode_batch(BytesSource(..., separator=...))`. The separator split happens inside gigatoken.
+- **HF tokenizers:** the usual Python route. The file is decoded to `str`, split on the separator, and passed to `encode_batch_fast(docs, add_special_tokens=False)`, which skips offsets. Timing stops when that call returns; the ids stay in HF's `Encoding` objects. Single-threaded runs set `TOKENIZERS_PARALLELISM=false` and `RAYON_NUM_THREADS=1`.
+
+### Corpora
+
+All three are OpenWebText samples with documents separated by `<|endoftext|>`. The files are identical on both machines (same MD5).
+
+| File | Size | Documents |
+|---|---|---|
+| `owt_valid_100m.txt` | 100 MB | 20,177 |
+| `owt_train_600m.txt` | 620 MB | first 619,995,057 bytes of the 1.5 GB file |
+| `owt_train_1500m.txt` | 1.5 GB | |
+
+## Results (MB/s)
+
+### B300 box: Xeon 6776P, 24 threads
+
+| Workload | Rounds | Pass | gigatoken | turbotoken | Speedup |
+|---|---|---|---|---|---|
+| 100 MB, all threads | 6 | cold | 1,729 (1,791) | 3,713 (3,835) | **2.15×** |
+| | | warm | 3,050 (3,494) | 6,134 (6,790) | **2.01×** |
+| 620 MB, all threads | 4 | cold | 3,497 (3,567) | 5,215 (5,281) | **1.49×** |
+| | | warm | 4,715 (5,191) | 6,060 (6,875) | **1.29×** |
+| 1.5 GB, all threads | 3 | cold | 4,050 (4,205) | 5,337 (5,520) | **1.32×** |
+| | | warm | 4,735 (4,784) | 5,987 (6,040) | **1.26×** |
+| 100 MB, 1 thread | 4 | cold | 363 (375) | 349 (376) | 0.96× |
+| | | warm | 669 (711) | 655 (682) | 0.98× |
+
+### Mac: Apple M5 Pro, 15 threads
+
+| Workload | Rounds | Pass | gigatoken | turbotoken | Speedup |
+|---|---|---|---|---|---|
+| 100 MB, all threads | 6 | cold | 2,837 (2,980) | 4,863 (5,069) | **1.71×** |
+| | | warm | 5,116 (6,688) | 12,730 (13,965) | **2.49×** |
+| 620 MB, all threads | 4 | cold | 4,493 (5,078) | 6,539 (6,807) | **1.46×** |
+| | | warm | 5,654 (7,072) | 11,943 (12,999) | **2.11×** |
+| 100 MB, 1 thread | 4 | cold | 684 (705) | 730 (732) | **1.07×** |
+| | | warm | 1,266 (1,309) | 1,429 (1,451) | **1.13×** |
+
+There is no 1.5 GB run on the Mac: gigatoken's parallel worker crashes with SIGTRAP on that file there. On Linux it completes.
+
+### vs HF tokenizers
+
+These runs pit turbotoken against HF only, since gigatoken already has full numbers above. The one exception is the Mac 100 MB case, where all three libraries ran in the same rotating rounds; gigatoken did 2,791 cold and 5,803 warm there.
+
+#### B300 box: Xeon 6776P, 24 threads
+
+| Workload | Rounds | Pass | HF tokenizers | turbotoken | Speedup |
+|---|---|---|---|---|---|
+| 100 MB, all threads | 6 | cold | 44 (44) | 3,717 (4,051) | **84×** |
+| | | warm | 45 (46) | 6,092 (6,452) | **135×** |
+| 620 MB, all threads | 4 | cold | 40 (40) | 4,835 (5,190) | **121×** |
+| | | warm | 41 (42) | 6,006 (6,635) | **146×** |
+| 1.5 GB, all threads | 2 | cold | 36 (37) | 5,479 (5,563) | **152×** |
+| | | warm | 38 (38) | 6,025 (6,046) | **159×** |
+| 100 MB, 1 thread | 4 | cold | 3 (3) | 356 (378) | **~120×** |
+| | | warm | 3 (3) | 650 (697) | **~220×** |
+
+#### Mac: Apple M5 Pro, 15 threads
+
+| Workload | Rounds | Pass | HF tokenizers | turbotoken | Speedup |
+|---|---|---|---|---|---|
+| 100 MB, all threads | 6 | cold | 65 (67) | 5,350 (5,465) | **82×** |
+| | | warm | 65 (68) | 12,964 (14,003) | **199×** |
+| 620 MB, all threads | 4 | cold | 62 (62) | 7,004 (7,628) | **113×** |
+| | | warm | 56 (58) | 11,468 (11,972) | **205×** |
+| 100 MB, 1 thread | 4 | cold | 8 (8) | 725 (733) | **91×** |
+| | | warm | 8 (8) | 1,464 (1,486) | **183×** |
+
+- HF's warm passes are no faster than its cold one, unlike the other two libraries.
+- The harness rounds HF's single-thread speeds to whole MB/s, so those speedups are approximate, especially on the B300.
+- turbotoken on one thread beats HF on all cores: on cold passes it is 8× faster on the B300 (356 vs 44 MB/s) and 11× on the Mac (725 vs 65).
+
+## Python bindings
+
+The `turbotoken-py` worker runs turbotoken through its Python bindings ([`python/`](python/)), calling `enc.encode_docs(raw_bytes)` the same way the gigatoken and HF workers are driven. Here it is against the Rust `owt` example in the same rounds, on 100 MB (MB/s):
+
+| Machine | Workload | Rounds | Pass | Rust example | Python bindings | Difference |
+|---|---|---|---|---|---|---|
+| B300 box | all threads | 10 | cold | 3,655 (3,856) | 3,467 (3,707) | −5% |
+| | | | warm | 6,071 (6,246) | 5,814 (6,258) | −4% |
+| | 1 thread | 4 | cold | 352 (361) | 346 (370) | −2% |
+| | | | warm | 630 (668) | 632 (664) | 0% |
+| Mac | all threads | 6 | cold | 4,706 (5,113) | 5,048 (5,261) | +7% |
+| | | | warm | 12,217 (13,443) | 12,112 (13,343) | −1% |
+| | 1 thread | 4 | cold | 705 (745) | 692 (696) | −2% |
+| | | | warm | 1,395 (1,454) | 1,367 (1,447) | −2% |
+
+Tokens were identical on the first 20,000 documents in every run.
+
+- **Single-threaded, on either machine,** the bindings cost nothing measurable.
+- **On the Mac with all threads** the differences go both ways, so they are noise.
+- **On the B300 with all threads** the Python path is consistently about 5% slower on cold passes. It lost the cold pass in every one of the 10 rounds. The cause hasn't been profiled.
+
+Even with that cost, the bindings are about 2× faster than gigatoken's Python API on this file. gigatoken did 1,729 cold and 3,050 warm on the B300 in an earlier run. The bindings haven't been run on the 620 MB and 1.5 GB files.
+
+## Notes
+
+- **The Xeon single-thread tie is the one open gap.** The rounds overlap (cold: turbotoken 336–376, gigatoken 354–375 MB/s), and other load on the box rose to about 2 during that run. turbotoken's x86 AVX-512 path has had less tuning than its NEON path. One M5 Pro core is about twice as fast as one Xeon core on this workload.
+- **On the B300, the lead shrinks as files grow.** It is about 2× at 100 MB but about 1.3× at 620 MB and 1.5 GB. With 24 threads both libraries level off around 5–6 GB/s. This suggests a shared limit such as memory bandwidth or page faults on the output, but it hasn't been profiled yet.
+- **The Mac numbers are noisier.** The machine also runs desktop apps and other long jobs, and its all-thread runs can vary up to 2× between rounds. That is why the tables use medians over at least 4 rounds where possible.
+- **gigatoken's warm passes vary more than turbotoken's** on both machines. For example, its 100 MB warm passes on the Mac range from 1,534 to 6,688 MB/s.
+
+## Reproducing
+
+```sh
+cargo build --release --example owt
+# the harness needs gigatoken, awkward, numpy and tokenizers in .venv
+# --libs picks a subset (default: gigatoken,turbotoken,hf); add turbotoken-py
+# for the Python bindings, after `cd python && maturin develop --release`
+.venv/bin/python bench/vs_gigatoken.py data/owt_valid_100m.txt --rounds 6 --passes 3
+.venv/bin/python bench/vs_gigatoken.py data/owt_train_600m.txt --rounds 4 --passes 3
+.venv/bin/python bench/vs_gigatoken.py data/owt_train_1500m.txt --rounds 3 --passes 2
+.venv/bin/python bench/vs_gigatoken.py data/owt_valid_100m.txt --rounds 4 --passes 2 --single
+```
+
+The 620 MB file is a prefix of the 1.5 GB one: `head -c 619995057 data/owt_train_1500m.txt > data/owt_train_600m.txt`.

@@ -1,0 +1,3 @@
+/turbotoken/*.so
+/turbotoken/*.pyd
+__pycache__/

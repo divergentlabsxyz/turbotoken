@@ -1,0 +1,17 @@
+[package]
+name = "turbotoken-py"
+version = "0.1.0"
+edition = "2024"
+description = "Python bindings for turbotoken"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "_turbotoken"
+crate-type = ["cdylib"]
+
+[dependencies]
+turbotoken = { path = ".." }
+pyo3 = "0.30.1"
+numpy = "0.30.0"
+rayon = "1"
