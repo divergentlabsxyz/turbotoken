@@ -8,7 +8,7 @@ repository = "https://github.com/divergentlabsxyz/turbotoken"
 license = "Apache-2.0"
 keywords = ["tokenizer", "bpe", "tiktoken", "simd", "llm"]
 categories = ["text-processing", "algorithms"]
-exclude = ["/data", "/bench", "/python", "/*.profraw"]
+exclude = ["/data", "/bench", "/python", "/scripts", "/*.profraw"]
 
 [features]
 default = ["parallel"]

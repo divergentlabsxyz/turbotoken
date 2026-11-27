@@ -23,8 +23,11 @@
 //! * word 0 stores `!k0`: `k0` is 8 bytes of UTF-8 text (zero padded), never
 //!   eight `0xFF` bytes, so `!k0 != 0`;
 //! * word 1 stores `k1 | len << 56`, `len >= 1`;
-//! * words 2-3 store 16-bit lanes `tok ^ 0xFFFF` (ids are < 0xFFFF, so lanes
-//!   are nonzero) and the count `n >= 1` in the last lane.
+//! * words 2-3 store 16-bit lanes `(tok & 0xFFFF) ^ 0xFFFF` and, in the last
+//!   lane, the count `n >= 1` in bits 0-2 and bit 16 of token `i` in bit
+//!   `3 + i` (17-bit ids, for vocabularies past 65535 tokens such as
+//!   DeepSeek's). Unused lanes are 0xFFFF, so word 2 is nonzero unless four
+//!   tokens all have their low 16 bits set; such a value just never hits.
 //!
 //! A reader that sees a half-written slot treats it as a miss and recomputes
 //! the (identical) answer, so results are exact regardless of timing.
@@ -75,16 +78,21 @@ pub(crate) fn cache_hash(key0: u64, key1: u64) -> u64 {
     (key0 ^ key1.rotate_left(31)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-/// Pack 1..=7 tokens into value words 2 and 3.
+/// Largest token id a cache value can hold.
+pub(crate) const MAX_CACHED_ID: u32 = 0x1FFFF;
+
+/// Pack 1..=7 tokens (ids <= [`MAX_CACHED_ID`]) into value words 2 and 3.
 #[inline]
 pub(crate) fn pack_value(toks: &[u32]) -> (u64, u64) {
     debug_assert!((1..=INLINE_TOKS).contains(&toks.len()));
     let mut lanes = [0xFFFFu16; 8];
-    for (l, &t) in lanes.iter_mut().zip(toks) {
-        debug_assert!(t < 0xFFFF);
+    let mut hi = 0u16;
+    for (i, (l, &t)) in lanes.iter_mut().zip(toks).enumerate() {
+        debug_assert!(t <= MAX_CACHED_ID);
         *l = (t as u16) ^ 0xFFFF;
+        hi |= ((t >> 16) as u16 & 1) << (3 + i);
     }
-    lanes[7] = toks.len() as u16;
+    lanes[7] = toks.len() as u16 | hi;
     let w2 = lanes[..4].iter().rev().fold(0u64, |a, &l| (a << 16) | l as u64);
     let w3 = lanes[4..].iter().rev().fold(0u64, |a, &l| (a << 16) | l as u64);
     (w2, w3)
@@ -93,7 +101,14 @@ pub(crate) fn pack_value(toks: &[u32]) -> (u64, u64) {
 /// Token count stored in a value (0 if the value word is not yet visible).
 #[inline(always)]
 pub(crate) fn value_len(w3: u64) -> usize {
-    (w3 >> 48) as usize
+    ((w3 >> 48) & 7) as usize
+}
+
+/// Token `i` of a value.
+#[inline(always)]
+fn value_tok(w2: u64, w3: u64, i: usize) -> u32 {
+    let w = if i < 4 { w2 >> (16 * i) } else { w3 >> (16 * (i - 4)) };
+    (w as u16 ^ 0xFFFF) as u32 | ((((w3 >> 48) >> (3 + i)) as u32 & 1) << 16)
 }
 
 /// Append the tokens of a value to `out`.
@@ -101,32 +116,33 @@ pub(crate) fn value_len(w3: u64) -> usize {
 pub(crate) fn unpack_into(w2: u64, w3: u64, out: &mut Vec<u32>) {
     let n = value_len(w3);
     for i in 0..n {
-        let w = if i < 4 { w2 >> (16 * i) } else { w3 >> (16 * (i - 4)) };
-        out.push((w as u16 ^ 0xFFFF) as u32);
+        out.push(value_tok(w2, w3, i));
     }
 }
 
-/// Write all 8 lanes of a value as u32 at `dst` (lanes past the count are junk).
+/// Per-lane left shifts moving bit `3 + i` of the last lane to bit 16.
+#[allow(dead_code)]
+static HI_SHIFTS: [i32; 8] = [13, 12, 11, 10, 9, 8, 7, 6];
+
+/// Write all 8 lanes of a value as u32 at `dst` (lanes past the count are
+/// junk). Without `WIDE`, bit 16 of the ids is taken to be 0.
 ///
 /// # Safety
 /// `dst` must be valid for 8 u32 writes.
 #[inline(always)]
 #[cfg(not(target_arch = "aarch64"))]
-unsafe fn store_lanes(dst: *mut u32, w2: u64, w3: u64) {
+unsafe fn store_lanes<const WIDE: bool>(dst: *mut u32, w2: u64, w3: u64) {
     #[cfg(target_arch = "x86_64")]
-    {
+    if !WIDE {
         use core::arch::x86_64::*;
         let v = _mm_xor_si128(_mm_set_epi64x(w3 as i64, w2 as i64), _mm_set1_epi32(-1));
         let z = _mm_setzero_si128();
         _mm_storeu_si128(dst as *mut __m128i, _mm_unpacklo_epi16(v, z));
         _mm_storeu_si128(dst.add(4) as *mut __m128i, _mm_unpackhi_epi16(v, z));
+        return;
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        for i in 0..8 {
-            let w = if i < 4 { w2 >> (16 * i) } else { w3 >> (16 * (i - 4)) };
-            *dst.add(i) = (w as u16 ^ 0xFFFF) as u32;
-        }
+    for i in 0..8 {
+        *dst.add(i) = value_tok(w2, w3, i);
     }
 }
 
@@ -198,7 +214,7 @@ impl Table {
     /// u32 writes.
     #[inline(always)]
     #[cfg(target_arch = "aarch64")]
-    pub(crate) unsafe fn probe_half(half: *const u8, key: *const u64, dst: *mut u32) -> usize {
+    pub(crate) unsafe fn probe_half<const WIDE: bool>(half: *const u8, key: *const u64, dst: *mut u32) -> usize {
         use core::arch::aarch64::*;
         let (k0, v0, k1, v1): (uint64x2_t, uint16x8_t, uint64x2_t, uint16x8_t);
         core::arch::asm!(
@@ -220,10 +236,21 @@ impl Table {
         let v = vbslq_u16(s0, v0, v1);
         let found = vgetq_lane_u64::<0>(vreinterpretq_u64_u32(m)) != 0;
         let lo_word = vgetq_lane_u64::<0>(vreinterpretq_u64_u16(v));
-        let cnt = vgetq_lane_u16::<7>(v) as usize;
+        let last = vgetq_lane_u16::<7>(v);
         let nv = vmvnq_u16(v);
-        vst1q_u32(dst, vmovl_u16(vget_low_u16(nv)));
-        vst1q_u32(dst.add(4), vmovl_high_u16(nv));
+        let (lo, hi) = (vmovl_u16(vget_low_u16(nv)), vmovl_high_u16(nv));
+        let cnt = if WIDE {
+            let l = vdupq_n_u32(last as u32);
+            let bit = vdupq_n_u32(0x1_0000);
+            let sh = HI_SHIFTS.as_ptr();
+            vst1q_u32(dst, vorrq_u32(lo, vandq_u32(vshlq_u32(l, vld1q_s32(sh)), bit)));
+            vst1q_u32(dst.add(4), vorrq_u32(hi, vandq_u32(vshlq_u32(l, vld1q_s32(sh.add(4))), bit)));
+            (last & 7) as usize
+        } else {
+            vst1q_u32(dst, lo);
+            vst1q_u32(dst.add(4), hi);
+            last as usize
+        };
         if found & (lo_word != 0) { cnt } else { 0 }
     }
 
@@ -237,7 +264,7 @@ impl Table {
     #[inline]
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2")]
-    pub(crate) unsafe fn probe_half_avx512(half: *const u8, key: *const u64, dst: *mut u32) -> usize {
+    pub(crate) unsafe fn probe_half_avx512<const WIDE: bool>(half: *const u8, key: *const u64, dst: *mut u32) -> usize {
         use core::arch::x86_64::*;
         let z = _mm512_load_si512(half as *const _);
         let k = _mm_loadu_si128(key as *const __m128i);
@@ -250,9 +277,18 @@ impl Table {
         let sel = (m0 as u8).wrapping_neg() & 0b11;
         let v = _mm_mask_mov_epi64(v1, sel, v0);
         let lo_word = _mm_cvtsi128_si64(v) as u64;
-        let cnt = (_mm_extract_epi16::<7>(v) as u16) as usize;
+        let last = _mm_extract_epi16::<7>(v) as u16;
         let nv = _mm_xor_si128(v, _mm_set1_epi32(-1));
-        _mm256_storeu_si256(dst as *mut __m256i, _mm256_cvtepu16_epi32(nv));
+        let mut toks = _mm256_cvtepu16_epi32(nv);
+        let cnt = if WIDE {
+            let sh = _mm256_loadu_si256(HI_SHIFTS.as_ptr() as *const __m256i);
+            let hi = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32(last as i32), sh), _mm256_set1_epi32(0x1_0000));
+            toks = _mm256_or_si256(toks, hi);
+            (last & 7) as usize
+        } else {
+            last as usize
+        };
+        _mm256_storeu_si256(dst as *mut __m256i, toks);
         if (m0 | m1) & (lo_word != 0) { cnt } else { 0 }
     }
 
@@ -264,7 +300,7 @@ impl Table {
     #[inline]
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
-    pub(crate) unsafe fn probe_half_avx2(half: *const u8, key: *const u64, dst: *mut u32) -> usize {
+    pub(crate) unsafe fn probe_half_avx2<const WIDE: bool>(half: *const u8, key: *const u64, dst: *mut u32) -> usize {
         use core::arch::x86_64::*;
         let s0 = _mm256_load_si256(half as *const __m256i);
         let s1 = _mm256_load_si256(half.add(32) as *const __m256i);
@@ -277,9 +313,18 @@ impl Table {
         let v1 = _mm256_extracti128_si256::<1>(s1);
         let v = if m0 { v0 } else { v1 };
         let lo_word = _mm_cvtsi128_si64(v) as u64;
-        let cnt = (_mm_extract_epi16::<7>(v) as u16) as usize;
+        let last = _mm_extract_epi16::<7>(v) as u16;
         let nv = _mm_xor_si128(v, _mm_set1_epi32(-1));
-        _mm256_storeu_si256(dst as *mut __m256i, _mm256_cvtepu16_epi32(nv));
+        let mut toks = _mm256_cvtepu16_epi32(nv);
+        let cnt = if WIDE {
+            let sh = _mm256_loadu_si256(HI_SHIFTS.as_ptr() as *const __m256i);
+            let hi = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32(last as i32), sh), _mm256_set1_epi32(0x1_0000));
+            toks = _mm256_or_si256(toks, hi);
+            (last & 7) as usize
+        } else {
+            last as usize
+        };
+        _mm256_storeu_si256(dst as *mut __m256i, toks);
         if (m0 | m1) & (lo_word != 0) { cnt } else { 0 }
     }
 
@@ -289,7 +334,7 @@ impl Table {
     /// As for the NEON version.
     #[inline(always)]
     #[cfg(not(target_arch = "aarch64"))]
-    pub(crate) unsafe fn probe_half(half: *const u8, key: *const u64, dst: *mut u32) -> usize {
+    pub(crate) unsafe fn probe_half<const WIDE: bool>(half: *const u8, key: *const u64, dst: *mut u32) -> usize {
         let w = half as *const AtomicU64;
         let (key0, key1) = (*key, *key.add(1));
         let ld = |i: usize| (*w.add(i)).load(Relaxed);
@@ -298,7 +343,7 @@ impl Table {
         let (a2, a3, b2, b3) = (ld(2), ld(3), ld(6), ld(7));
         let w2 = if m0 { a2 } else { b2 };
         let w3 = if m0 { a3 } else { b3 };
-        store_lanes(dst, w2, w3);
+        store_lanes::<WIDE>(dst, w2, w3);
         if (m0 | m1) & (w2 != 0) { value_len(w3) } else { 0 }
     }
 

@@ -1,11 +1,11 @@
 //! Multi-threaded encoding.
 //!
-//! Large inputs are cut at *safe split points*: positions where the GPT-2
-//! regex is guaranteed to start a new piece no matter what precedes or
+//! Large inputs are cut at *safe split points*: positions where the split
+//! pattern is guaranteed to start a new piece no matter what precedes or
 //! follows, so encoding the chunks independently and concatenating is exactly
 //! equal to encoding the whole text.
 //!
-//! A position `p` (a char boundary) is safe when the char before it, `a`, is
+//! For GPT-2, a position `p` (a char boundary) is safe when the char before it, `a`, is
 //! not whitespace, and either
 //!   * the char at `p`, `b`, is whitespace, or
 //!   * `b` is not whitespace, `class(a) != class(b)`, and not (`a == '\''` and
@@ -16,8 +16,9 @@
 //! lookaheads in the pattern (`(?!\S)`, `$`) belong to whitespace pieces. The
 //! pattern has no lookbehind, so the matches from `p` on depend only on
 //! `text[p..]`. (Cf. the safe-cut rules of Zhang & Cao, arXiv:2610.19801.)
+//! DeepSeek-V3's rules are in [`crate::deepseek::is_safe_split`].
 
-use crate::encoder::{DocBatch, Tokenizer};
+use crate::encoder::{DocBatch, Pretokenizer, Tokenizer};
 use crate::unicode::{CLS_L, CLS_W, class_of, decode_utf8};
 use rayon::prelude::*;
 use std::cell::UnsafeCell;
@@ -55,18 +56,35 @@ fn is_safe_split(text: &[u8], p: usize) -> bool {
     cb != ca && !(text[p - 1] == b'\'' && cb == CLS_L)
 }
 
-/// Find a safe split point in `[from, from + max_scan)`, if any.
-pub fn find_split(text: &[u8], from: usize, max_scan: usize) -> Option<usize> {
-    let end = (from + max_scan).min(text.len());
-    (from..end).find(|&p| is_safe_split(text, p))
+/// Whether `p` is a safe split point of `text` for `tok`'s pre-tokenizer
+/// (GPT-2 rules above, DeepSeek's in [`crate::deepseek::is_safe_split`]).
+pub fn is_safe_split_for(tok: &Tokenizer, text: &[u8], p: usize) -> bool {
+    match tok.pretokenizer() {
+        Pretokenizer::Gpt2 => is_safe_split(text, p),
+        Pretokenizer::DeepSeekV3 => crate::deepseek::is_safe_split(text, p),
+    }
 }
 
-/// Chunk boundaries (including 0 and len) of roughly `target` bytes each.
+/// Find a safe split point (GPT-2) in `[from, from + max_scan)`, if any.
+pub fn find_split(text: &[u8], from: usize, max_scan: usize) -> Option<usize> {
+    find_split_with(text, from, max_scan, is_safe_split)
+}
+
+fn find_split_with(text: &[u8], from: usize, max_scan: usize, safe: fn(&[u8], usize) -> bool) -> Option<usize> {
+    let end = (from + max_scan).min(text.len());
+    (from..end).find(|&p| safe(text, p))
+}
+
+/// Chunk boundaries (including 0 and len) of roughly `target` bytes each (GPT-2).
 pub fn split_points(text: &[u8], target: usize) -> Vec<usize> {
+    split_points_with(text, target, is_safe_split)
+}
+
+fn split_points_with(text: &[u8], target: usize, safe: fn(&[u8], usize) -> bool) -> Vec<usize> {
     let mut pts = vec![0];
     let mut pos = target;
     while pos < text.len() {
-        match find_split(text, pos, 1 << 20) {
+        match find_split_with(text, pos, 1 << 20, safe) {
             Some(p) => {
                 pts.push(p);
                 pos = p + target;
@@ -79,6 +97,14 @@ pub fn split_points(text: &[u8], target: usize) -> Vec<usize> {
 }
 
 impl Tokenizer {
+    fn split_points(&self, text: &[u8], target: usize) -> Vec<usize> {
+        let safe = match self.pretokenizer() {
+            Pretokenizer::Gpt2 => is_safe_split,
+            Pretokenizer::DeepSeekV3 => crate::deepseek::is_safe_split,
+        };
+        split_points_with(text, target, safe)
+    }
+
     /// Encode a large text using all rayon threads. Output is identical to
     /// [`Tokenizer::encode_ordinary`].
     pub fn encode_ordinary_parallel(&self, text: &str) -> Vec<u32> {
@@ -90,7 +116,7 @@ impl Tokenizer {
         self.presize(bytes.len());
         // ~8 chunks per thread for load balance, but keep chunks >= 64 KiB.
         let target = (bytes.len() / (threads * 8)).max(64 * 1024);
-        let pts = split_points(bytes, target);
+        let pts = self.split_points(bytes, target);
         let (tokens, _) = par_gather(pts.len() - 1, bytes.len(), |i, v| {
             // SAFETY: split points are char boundaries of valid UTF-8.
             unsafe { self.encode_bytes_into(&bytes[pts[i]..pts[i + 1]], v) };
@@ -182,7 +208,7 @@ impl Tokenizer {
         }
         let threads = rayon::current_num_threads();
         let target = (bytes.len() / (threads * 8)).max(64 * 1024);
-        let pts = split_points(bytes, target);
+        let pts = self.split_points(bytes, target);
         pts.par_windows(2)
             .map(|w| self.count(unsafe { std::str::from_utf8_unchecked(&bytes[w[0]..w[1]]) }))
             .sum()

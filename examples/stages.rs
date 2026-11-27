@@ -6,8 +6,14 @@ fn best<F: FnMut() -> usize>(mut f: F, bytes: usize) -> f64 {
     bytes as f64 / b / 1e6
 }
 fn main() {
-    let tok = turbotoken::Tokenizer::gpt2();
-    for path in std::env::args().skip(1) {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let tok = if args.first().map(String::as_str) == Some("--deepseek") {
+        args.remove(0);
+        turbotoken::Tokenizer::deepseek_v3()
+    } else {
+        turbotoken::Tokenizer::gpt2()
+    };
+    for path in args {
         let raw = std::fs::read(&path).unwrap();
         let raw = &raw[..raw.len().min(20_000_000)];
         let text = String::from_utf8_lossy(raw).into_owned();

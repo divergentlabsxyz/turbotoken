@@ -4,6 +4,7 @@
 //! array plus offsets.
 //!
 //!   cargo run --release --example owt -- FILE [--passes N] [--single] [--dump PATH DOCS]
+//!       [--tokenizer gpt2|deepseek_v3] [--sep SEPARATOR]
 //!
 //! Prints one JSON line per pass. Pass 0 is cold (fresh process, empty caches).
 use std::time::Instant;
@@ -15,8 +16,12 @@ fn main() {
     let passes: usize = flag("--passes").map(|i| args[i + 1].parse().unwrap()).unwrap_or(3);
     let single = flag("--single").is_some();
     let raw = std::fs::read(path).unwrap();
-    let sep = "<|endoftext|>";
-    let tok = turbotoken::Tokenizer::gpt2();
+    let sep = flag("--sep").map(|i| args[i + 1].as_str()).unwrap_or("<|endoftext|>");
+    let tok = match flag("--tokenizer").map(|i| args[i + 1].as_str()) {
+        None | Some("gpt2") => turbotoken::Tokenizer::gpt2(),
+        Some("deepseek_v3") => turbotoken::Tokenizer::deepseek_v3(),
+        Some(t) => panic!("unknown tokenizer {t}"),
+    };
     let threads = if single { 1 } else { rayon::current_num_threads() };
     for pass in 0..passes {
         let t = Instant::now();

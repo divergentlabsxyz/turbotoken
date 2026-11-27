@@ -139,11 +139,25 @@ impl LongTable {
 
 const PAIR_EMPTY: u64 = u64::MAX;
 const KP: u64 = 0x9FB2_1C65_1E98_DF25;
+/// Bits per token id in a pair key and slot (ids must be below `1 << ID_BITS`).
+pub const ID_BITS: u32 = 21;
+const ID_MASK: u64 = (1 << ID_BITS) - 1;
 
-/// (a, b) -> id(bytes(a) ++ bytes(b)), or `u32::MAX` if the concatenation is not a token.
+#[inline(always)]
+fn pair_key(a: u32, b: u32) -> u64 {
+    ((a as u64) << ID_BITS) | b as u64
+}
+
+/// (a, b) -> id(bytes(a) ++ bytes(b)) if that pair is a merge, else `u32::MAX`.
+///
+/// A slot is `key << ID_BITS | merged` with `key = a << ID_BITS | b`: 63 bits,
+/// so it never equals the empty marker.
 pub struct PairTable {
-    /// Direct table for the first BPE step: raw bytes (x << 8 | y) -> merged id (0xFFFF = none).
-    bytepair: Box<[u16]>,
+    /// Direct table for the first BPE step: raw bytes (x << 8 | y) -> merged
+    /// id (0xFFFF = none), when every such id fits in 16 bits.
+    bytepair16: Box<[u16]>,
+    /// The same with 32-bit ids, used instead when some do not.
+    bytepair32: Box<[u32]>,
     slots: Box<[u64]>,
     shift: u32,
     mask: usize,
@@ -159,32 +173,30 @@ impl PairTable {
         let mask = size - 1;
         let shift = 64 - bits;
         for &(a, b, m) in pairs {
-            assert!(a < 0xFFFF && b < 0xFFFF);
-            let key = (a << 16) | b;
-            let mut i = ((key as u64).wrapping_mul(KP) >> shift) as usize;
+            assert!((a | b | m) as u64 <= ID_MASK, "token id too large for the pair table");
+            let key = pair_key(a, b);
+            let mut i = (key.wrapping_mul(KP) >> shift) as usize;
             while slots[i] != PAIR_EMPTY {
-                assert_ne!((slots[i] >> 32) as u32, key, "duplicate pair");
+                assert_ne!(slots[i] >> ID_BITS, key, "duplicate pair");
                 i = (i + 1) & mask;
             }
-            slots[i] = ((key as u64) << 32) | m as u64;
+            slots[i] = (key << ID_BITS) | m as u64;
         }
         let max_rank = pairs.iter().map(|p| p.2).max().unwrap_or(0);
         let mut t = PairTable {
-            bytepair: vec![0xFFFFu16; 65536].into_boxed_slice(),
+            bytepair16: Box::new([]),
+            bytepair32: Box::new([]),
             slots,
             shift,
             mask,
             len: pairs.len(),
             max_rank,
         };
-        for x in 0..256usize {
-            for y in 0..256usize {
-                let m = t.get(byte_tok[x], byte_tok[y]);
-                if m != u32::MAX {
-                    assert!(m < 0xFFFF);
-                    t.bytepair[(x << 8) | y] = m as u16;
-                }
-            }
+        let direct: Vec<u32> = (0..65536usize).map(|i| t.get(byte_tok[i >> 8], byte_tok[i & 255])).collect();
+        if direct.iter().all(|&m| m == u32::MAX || m < 0xFFFF) {
+            t.bytepair16 = direct.iter().map(|&m| if m == u32::MAX { 0xFFFF } else { m as u16 }).collect();
+        } else {
+            t.bytepair32 = direct.into_boxed_slice();
         }
         t
     }
@@ -192,9 +204,15 @@ impl PairTable {
     /// Merge of two single-byte tokens, by raw byte values.
     #[inline(always)]
     pub fn get_bytes(&self, x: u8, y: u8) -> u32 {
-        // SAFETY: index < 65536.
-        let v = unsafe { *self.bytepair.get_unchecked(((x as usize) << 8) | y as usize) };
-        if v == 0xFFFF { u32::MAX } else { v as u32 }
+        let i = ((x as usize) << 8) | y as usize;
+        if self.bytepair32.is_empty() {
+            // SAFETY: i < 65536 = bytepair16.len().
+            let v = unsafe { *self.bytepair16.get_unchecked(i) };
+            if v == 0xFFFF { u32::MAX } else { v as u32 }
+        } else {
+            // SAFETY: i < 65536 = bytepair32.len().
+            unsafe { *self.bytepair32.get_unchecked(i) }
+        }
     }
 
     pub fn max_rank(&self) -> u32 {
@@ -203,13 +221,16 @@ impl PairTable {
 
     /// All (a, b, merged) entries.
     pub fn entries(&self) -> Vec<(u32, u32, u32)> {
-        self.slots.iter().filter(|&&s| s != PAIR_EMPTY).map(|&s| ((s >> 48) as u32, ((s >> 32) & 0xFFFF) as u32, s as u32)).collect()
+        self.slots
+            .iter()
+            .filter(|&&s| s != PAIR_EMPTY)
+            .map(|&s| ((s >> (2 * ID_BITS)) as u32, ((s >> ID_BITS) & ID_MASK) as u32, (s & ID_MASK) as u32))
+            .collect()
     }
 
     #[inline(always)]
     pub fn prefetch(&self, a: u32, b: u32) {
-        let key = (a << 16) | b;
-        let i = ((key as u64).wrapping_mul(KP) >> self.shift) as usize;
+        let i = (pair_key(a, b).wrapping_mul(KP) >> self.shift) as usize;
         // SAFETY: i < slots.len(); prefetches never fault.
         unsafe {
             let p = self.slots.as_ptr().add(i) as *const u8;
@@ -224,13 +245,13 @@ impl PairTable {
 
     #[inline(always)]
     pub fn get(&self, a: u32, b: u32) -> u32 {
-        let key = (a << 16) | b;
-        let mut i = ((key as u64).wrapping_mul(KP) >> self.shift) as usize;
+        let key = pair_key(a, b);
+        let mut i = (key.wrapping_mul(KP) >> self.shift) as usize;
         loop {
             // SAFETY: masked index.
             let s = unsafe { *self.slots.get_unchecked(i) };
-            if (s >> 32) as u32 == key {
-                return s as u32;
+            if s >> ID_BITS == key {
+                return (s & ID_MASK) as u32;
             }
             if s == PAIR_EMPTY {
                 return u32::MAX;
@@ -336,30 +357,30 @@ pub struct PerfectPairs {
     bucket_shift: u32,
     mask: u64,
     seed: u64,
-    slots: Box<[u64]>, // key << 32 | merged; empty = u64::MAX
+    slots: Box<[u64]>, // key << ID_BITS | merged; empty = u64::MAX
 }
 
 impl PerfectPairs {
     pub fn build(pairs: &[(u32, u32, u32)]) -> Self {
-        let raw: Vec<u64> = pairs.iter().map(|&(a, b, _)| (((a as u64) << 16) | b as u64).wrapping_mul(KP)).collect();
+        let raw: Vec<u64> = pairs.iter().map(|&(a, b, _)| pair_key(a, b).wrapping_mul(KP)).collect();
         let slot_bits = ((pairs.len() as f64 / 0.80).log2().ceil() as u32).max(4);
         let (seed, pl) = place_with_seeds(&raw, slot_bits, 4.0);
         let mut slots = vec![u64::MAX; 1 << slot_bits].into_boxed_slice();
         for (i, &(a, b, m)) in pairs.iter().enumerate() {
-            slots[pl.slot_of[i] as usize] = (((a as u64) << 16 | b as u64) << 32) | m as u64;
+            slots[pl.slot_of[i] as usize] = (pair_key(a, b) << ID_BITS) | m as u64;
         }
         PerfectPairs { disp: pl.disp, bucket_shift: pl.bucket_shift, mask: pl.mask, seed, slots }
     }
 
     #[inline(always)]
     pub fn get(&self, a: u32, b: u32) -> u32 {
-        let key = ((a as u64) << 16) | b as u64;
+        let key = pair_key(a, b);
         let r = key.wrapping_mul(KP);
         let h = (r ^ (r >> 32)).wrapping_mul(self.seed);
         let i = xor_slot(h, &self.disp, self.bucket_shift, self.mask);
         // SAFETY: i <= mask < slots.len().
         let s = unsafe { *self.slots.get_unchecked(i) };
-        if (s >> 32) == key { s as u32 } else { u32::MAX }
+        if (s >> ID_BITS) == key { (s & ID_MASK) as u32 } else { u32::MAX }
     }
 }
 

@@ -1,6 +1,9 @@
-//! Vocabulary loading (tiktoken `.tiktoken` format: `base64(token) rank` per line).
+//! Vocabulary loading: tiktoken's `.tiktoken` format (`base64(token) rank`
+//! per line) and turbotoken's `.bpe` format for Hugging Face byte-level BPEs
+//! (see `scripts/make_bpe_asset.py`).
 
 pub static R50K_BASE: &[u8] = include_bytes!("../assets/r50k_base.tiktoken");
+pub static DEEPSEEK_V3: &[u8] = include_bytes!("../assets/deepseek_v3.bpe");
 
 pub const ENDOFTEXT: &str = "<|endoftext|>";
 pub const ENDOFTEXT_ID: u32 = 50256;
@@ -53,6 +56,56 @@ pub fn parse_tiktoken(data: &[u8]) -> Vec<Vec<u8>> {
         assert_eq!(p.0 as usize, i, "ranks must be dense");
     }
     pairs.into_iter().map(|p| p.1).collect()
+}
+
+/// A parsed `.bpe` file.
+pub struct BpeFile {
+    /// Mergeable tokens `(id, bytes)`, in id order.
+    pub tokens: Vec<(u32, Vec<u8>)>,
+    /// `(left, right, merged)`, in merge order (= increasing `merged`).
+    pub merges: Vec<(u32, u32, u32)>,
+    /// Added tokens `(bytes, id)`, special or not.
+    pub added: Vec<(Vec<u8>, u32)>,
+}
+
+/// Parse a `.bpe` file: `<base64 bytes> <id> <split | s | a>` per line,
+/// `#` comments.
+pub fn parse_bpe(data: &[u8]) -> BpeFile {
+    use std::collections::HashMap;
+    let mut tokens = Vec::new();
+    let mut splits = Vec::new();
+    let mut added = Vec::new();
+    for line in data.split(|&b| b == b'\n') {
+        if line.is_empty() || line[0] == b'#' {
+            continue;
+        }
+        let line = std::str::from_utf8(line).expect("malformed .bpe line");
+        let mut f = line.split(' ');
+        let (Some(b64), Some(id), Some(kind), None) = (f.next(), f.next(), f.next(), f.next()) else {
+            panic!("malformed .bpe line: {line}");
+        };
+        let bytes = b64_decode(b64.as_bytes());
+        let id: u32 = id.parse().expect("malformed .bpe id");
+        match kind {
+            "s" | "a" => added.push((bytes, id)),
+            k => {
+                let split: usize = k.parse().expect("malformed .bpe split");
+                assert!(split < bytes.len() && (split == 0) == (bytes.len() == 1), "bad split in .bpe line: {line}");
+                splits.push(split);
+                tokens.push((id, bytes));
+            }
+        }
+    }
+    let ids: HashMap<&[u8], u32> = tokens.iter().map(|(id, b)| (b.as_slice(), *id)).collect();
+    let mut merges = Vec::new();
+    for ((id, b), &k) in tokens.iter().zip(&splits) {
+        if k > 0 {
+            let (l, r) = b.split_at(k);
+            merges.push((ids[l], ids[r], *id));
+        }
+    }
+    assert!(merges.windows(2).all(|w| w[0].2 < w[1].2), "merge results must increase with merge order");
+    BpeFile { tokens, merges, added }
 }
 
 /// Flat arena of token byte strings, indexed by token id (used for decoding).

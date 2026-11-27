@@ -15,13 +15,21 @@ the separator, `encode_batch_fast` (no offsets). Its timed region ends when
 the raw bytes), to compare like-for-like with the Python-driven libraries; it
 needs `maturin develop --release` in python/ first.
 
+`--tokenizer deepseek_v3` benchmarks DeepSeek-V3 instead of GPT-2 (reading
+data/deepseek_v3-tokenizer.json, the `deepseek-ai/DeepSeek-V3` tokenizer.json,
+for gigatoken and HF); documents are still split on `<|endoftext|>`.
+
 usage: .venv/bin/python bench/vs_gigatoken.py FILE [--rounds R] [--passes P] [--single]
                                               [--libs gigatoken,turbotoken,hf,turbotoken-py]
+                                              [--tokenizer gpt2|deepseek_v3]
 """
 import json, os, statistics, subprocess, sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TOKENIZER = os.path.join(ROOT, "data", "gpt2-tokenizer.json")
+TOKENIZERS = {
+    "gpt2": os.path.join(ROOT, "data", "gpt2-tokenizer.json"),
+    "deepseek_v3": os.path.join(ROOT, "data", "deepseek_v3-tokenizer.json"),
+}
 SEP = b"<|endoftext|>"
 DUMP_DOCS = 20000
 
@@ -32,13 +40,13 @@ def report(lib, single, p, secs, nbytes, ntok, ndocs):
                       "tokens": ntok, "docs": ndocs}), flush=True)
 
 
-def gigatoken_worker(path, passes, single, dump=None, dump_docs=0):
+def gigatoken_worker(name, path, passes, single, dump=None, dump_docs=0):
     import time
     import awkward as ak
     import numpy as np
     import gigatoken as gt
 
-    tok = gt.Tokenizer(TOKENIZER)
+    tok = gt.Tokenizer(TOKENIZERS[name])
     raws = [open(path, "rb").read()]
     nbytes = len(raws[0])
     for p in range(passes):
@@ -52,7 +60,7 @@ def gigatoken_worker(path, passes, single, dump=None, dump_docs=0):
         del enc
 
 
-def hf_worker(path, passes, single, dump=None, dump_docs=0):
+def hf_worker(name, path, passes, single, dump=None, dump_docs=0):
     if single:
         # Must be set before tokenizers is imported.
         os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -61,7 +69,7 @@ def hf_worker(path, passes, single, dump=None, dump_docs=0):
     import numpy as np
     from tokenizers import Tokenizer
 
-    tok = Tokenizer.from_file(TOKENIZER)
+    tok = Tokenizer.from_file(TOKENIZERS[name])
     raw = open(path, "rb").read()
     sep = SEP.decode()
     for p in range(passes):
@@ -76,13 +84,13 @@ def hf_worker(path, passes, single, dump=None, dump_docs=0):
         del encs, docs
 
 
-def turbotoken_py_worker(path, passes, single, dump=None, dump_docs=0):
+def turbotoken_py_worker(name, path, passes, single, dump=None, dump_docs=0):
     """turbotoken through its Python bindings (python/), like the other workers."""
     import time
     import numpy as np
     import turbotoken
 
-    enc = turbotoken.get_encoding("gpt2")
+    enc = turbotoken.get_encoding(name)
     raw = open(path, "rb").read()
     for p in range(passes):
         t = time.perf_counter()
@@ -105,21 +113,23 @@ def run(cmd):
 def main():
     a = sys.argv[1:]
     if a[0] == "--worker":
-        lib, path, passes, single = a[1], a[2], int(a[3]), a[4] == "1"
-        dump = a[5] if len(a) > 5 else None
-        return WORKERS[lib](path, passes, single, dump, int(a[6]) if dump else 0)
+        lib, name, path, passes, single = a[1], a[2], a[3], int(a[4]), a[5] == "1"
+        dump = a[6] if len(a) > 6 else None
+        return WORKERS[lib](name, path, passes, single, dump, int(a[7]) if dump else 0)
     path = a[0]
     rounds = int(a[a.index("--rounds") + 1]) if "--rounds" in a else 5
     passes = int(a[a.index("--passes") + 1]) if "--passes" in a else 3
     single = "--single" in a
     libs = a[a.index("--libs") + 1].split(",") if "--libs" in a else ["gigatoken", "turbotoken", "hf"]
+    name = a[a.index("--tokenizer") + 1] if "--tokenizer" in a else "gpt2"
+    assert name in TOKENIZERS, name
     turbo = os.path.join(ROOT, "target", "release", "examples", "owt")
 
     def cmd(lib, passes, dump=None):
         if lib == "turbotoken":
-            c = [turbo, path, "--passes", str(passes)] + (["--single"] if single else [])
+            c = [turbo, path, "--passes", str(passes), "--tokenizer", name] + (["--single"] if single else [])
             return c + (["--dump", dump, str(DUMP_DOCS)] if dump else [])
-        c = [sys.executable, __file__, "--worker", lib, path, str(passes), "1" if single else "0"]
+        c = [sys.executable, __file__, "--worker", lib, name, path, str(passes), "1" if single else "0"]
         return c + ([dump, str(DUMP_DOCS)] if dump else [])
 
     # Correctness on the first DUMP_DOCS documents, against turbotoken.
@@ -144,7 +154,7 @@ def main():
                 res[lib].setdefault(row["pass"], []).append(row["mbs"])
             print(f"round {r} {lib:<10} " + " ".join(f"p{row['pass']}={row['mbs']:.0f}" for row in rows), flush=True)
     size = os.path.getsize(path) / 1e6
-    print(f"\n{os.path.basename(path)} ({size:.0f} MB), {'1 thread' if single else 'all threads'}, MB/s over {rounds} rounds")
+    print(f"\n{name}, {os.path.basename(path)} ({size:.0f} MB), {'1 thread' if single else 'all threads'}, MB/s over {rounds} rounds")
     print("| library | cold pass (median) | cold (best) | warm passes (median) | warm (best) |")
     print("|---|---|---|---|---|")
     for lib, by in res.items():

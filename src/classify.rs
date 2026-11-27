@@ -377,6 +377,182 @@ impl Classifier for Avx512 {
     }
 }
 
+// ---------------------------------------------------------------------------
+// DeepSeek-V3 classifiers
+// ---------------------------------------------------------------------------
+
+/// ASCII-level masks for the DeepSeek pre-tokenizer (bit i = byte i).
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct DsRawMasks {
+    /// `[A-Za-z]`
+    pub l: u64,
+    /// `[0-9]`
+    pub n: u64,
+    /// ASCII whitespace `[\t\n\x0B\x0C\r ]`
+    pub ws: u64,
+    /// `\r` or `\n`
+    pub r: u64,
+    /// Controls: `< 0x20` or `0x7F` (whitespace included)
+    pub ctl: u64,
+    /// `' '`
+    pub sp: u64,
+    /// bytes >= 0x80
+    pub hi: u64,
+    /// UTF-8 continuation bytes (0x80..=0xBF). Only valid when `hi != 0`.
+    pub cont: u64,
+}
+
+pub trait DsClassifier: Copy {
+    /// Classify the 64 bytes at `ptr`.
+    ///
+    /// # Safety
+    /// `ptr..ptr+64` must be readable and the CPU must support the backend.
+    unsafe fn classify_ds(self, ptr: *const u8) -> DsRawMasks;
+}
+
+impl DsClassifier for Scalar {
+    #[inline(always)]
+    unsafe fn classify_ds(self, ptr: *const u8) -> DsRawMasks {
+        let mut m = DsRawMasks::default();
+        const H: u64 = 0x8080_8080_8080_8080;
+        for i in 0..8 {
+            let x = u64::from_le(core::ptr::read_unaligned(ptr.add(8 * i) as *const u64));
+            let hi = x & H;
+            let a = x & 0x7F7F_7F7F_7F7F_7F7F;
+            let not_hi = !hi & H;
+            let lower = a | 0x2020_2020_2020_2020;
+            let l = !swar_lt(lower, b'a') & swar_lt(lower, b'a' + 26) & H;
+            let n = !swar_lt(a, b'0') & swar_lt(a, b'9' + 1) & H;
+            let sp = swar_eq(a, b' ');
+            let ws = sp | (!swar_lt(a, 9) & swar_lt(a, 14) & H);
+            let r = swar_eq(a, b'\n') | swar_eq(a, b'\r');
+            let ctl = swar_lt(a, 0x20) | swar_eq(a, 0x7F);
+            let cont = hi & !((x & 0x4040_4040_4040_4040) << 1);
+            let sh = 8 * i;
+            m.l |= swar_movemask(l & not_hi) << sh;
+            m.n |= swar_movemask(n & not_hi) << sh;
+            m.ws |= swar_movemask(ws & not_hi) << sh;
+            m.r |= swar_movemask(r & not_hi) << sh;
+            m.ctl |= swar_movemask(ctl & not_hi) << sh;
+            m.sp |= swar_movemask(sp & not_hi) << sh;
+            m.hi |= swar_movemask(hi) << sh;
+            m.cont |= swar_movemask(cont) << sh;
+        }
+        m
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl DsClassifier for Neon {
+    #[inline(always)]
+    unsafe fn classify_ds(self, ptr: *const u8) -> DsRawMasks {
+        use core::arch::aarch64::*;
+        use neon_impl::movemask4;
+        let v = [vld1q_u8(ptr), vld1q_u8(ptr.add(16)), vld1q_u8(ptr.add(32)), vld1q_u8(ptr.add(48))];
+        let c20 = vdupq_n_u8(0x20);
+        let ca = vdupq_n_u8(b'a');
+        let c26 = vdupq_n_u8(26);
+        let c0 = vdupq_n_u8(b'0');
+        let c10 = vdupq_n_u8(10);
+        let c9 = vdupq_n_u8(9);
+        let c5 = vdupq_n_u8(5);
+        let c13 = vdupq_n_u8(13);
+        let c7f = vdupq_n_u8(0x7F);
+        let z = vdupq_n_u8(0);
+        let (mut l, mut n, mut ws, mut r, mut ctl, mut sp) = ([z; 4], [z; 4], [z; 4], [z; 4], [z; 4], [z; 4]);
+        for i in 0..4 {
+            let x = v[i];
+            l[i] = vcltq_u8(vsubq_u8(vorrq_u8(x, c20), ca), c26);
+            n[i] = vcltq_u8(vsubq_u8(x, c0), c10);
+            sp[i] = vceqq_u8(x, c20);
+            ws[i] = vorrq_u8(sp[i], vcltq_u8(vsubq_u8(x, c9), c5));
+            r[i] = vorrq_u8(vceqq_u8(x, c10), vceqq_u8(x, c13));
+            ctl[i] = vorrq_u8(vcltq_u8(x, c20), vceqq_u8(x, c7f));
+        }
+        let any_hi = vmaxvq_u8(vorrq_u8(vorrq_u8(v[0], v[1]), vorrq_u8(v[2], v[3])));
+        let (hi, cont) = if any_hi >= 0x80 {
+            let c80 = vdupq_n_u8(0x80);
+            let cc0 = vdupq_n_u8(0xC0);
+            let h = |x: uint8x16_t| vcgeq_u8(x, c80);
+            let k = |x: uint8x16_t| vceqq_u8(vandq_u8(x, cc0), c80);
+            (movemask4(h(v[0]), h(v[1]), h(v[2]), h(v[3])), movemask4(k(v[0]), k(v[1]), k(v[2]), k(v[3])))
+        } else {
+            (0, 0)
+        };
+        let mm = |a: [uint8x16_t; 4]| movemask4(a[0], a[1], a[2], a[3]);
+        DsRawMasks { l: mm(l), n: mm(n), ws: mm(ws), r: mm(r), ctl: mm(ctl), sp: mm(sp), hi, cont }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl DsClassifier for Avx2 {
+    #[inline]
+    #[target_feature(enable = "avx2,bmi1,bmi2,popcnt,lzcnt")]
+    unsafe fn classify_ds(self, ptr: *const u8) -> DsRawMasks {
+        use core::arch::x86_64::*;
+        #[inline(always)]
+        unsafe fn le(x: __m256i, c: __m256i) -> __m256i {
+            _mm256_cmpeq_epi8(_mm256_min_epu8(x, c), x)
+        }
+        let v0 = _mm256_loadu_si256(ptr as *const __m256i);
+        let v1 = _mm256_loadu_si256(ptr.add(32) as *const __m256i);
+        let c20 = _mm256_set1_epi8(0x20);
+        let ca = _mm256_set1_epi8(b'a' as i8);
+        let c25 = _mm256_set1_epi8(25);
+        let c0 = _mm256_set1_epi8(b'0' as i8);
+        let c9v = _mm256_set1_epi8(9);
+        let c4 = _mm256_set1_epi8(4);
+        let c10 = _mm256_set1_epi8(10);
+        let c13 = _mm256_set1_epi8(13);
+        let c1f = _mm256_set1_epi8(0x1F);
+        let c7f = _mm256_set1_epi8(0x7F);
+        let cc0 = _mm256_set1_epi8(0xC0u8 as i8);
+        let c80 = _mm256_set1_epi8(0x80u8 as i8);
+        let mm = |x: __m256i, y: __m256i| -> u64 {
+            (_mm256_movemask_epi8(x) as u32 as u64) | ((_mm256_movemask_epi8(y) as u32 as u64) << 32)
+        };
+        let l = |x| le(_mm256_sub_epi8(_mm256_or_si256(x, c20), ca), c25);
+        let n = |x| le(_mm256_sub_epi8(x, c0), c9v);
+        let sp = |x| _mm256_cmpeq_epi8(x, c20);
+        let ws = |x| _mm256_or_si256(_mm256_cmpeq_epi8(x, c20), le(_mm256_sub_epi8(x, c9v), c4));
+        let r = |x| _mm256_or_si256(_mm256_cmpeq_epi8(x, c10), _mm256_cmpeq_epi8(x, c13));
+        let ctl = |x| _mm256_or_si256(le(x, c1f), _mm256_cmpeq_epi8(x, c7f));
+        let cont = |x| _mm256_cmpeq_epi8(_mm256_and_si256(x, cc0), c80);
+        let hi = mm(v0, v1);
+        DsRawMasks {
+            l: mm(l(v0), l(v1)),
+            n: mm(n(v0), n(v1)),
+            ws: mm(ws(v0), ws(v1)),
+            r: mm(r(v0), r(v1)),
+            ctl: mm(ctl(v0), ctl(v1)),
+            sp: mm(sp(v0), sp(v1)),
+            hi,
+            cont: if hi != 0 { mm(cont(v0), cont(v1)) } else { 0 },
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+impl DsClassifier for Avx512 {
+    #[inline]
+    #[target_feature(enable = "avx512f,avx512bw,avx2,bmi1,bmi2,popcnt,lzcnt")]
+    unsafe fn classify_ds(self, ptr: *const u8) -> DsRawMasks {
+        use core::arch::x86_64::*;
+        let v = _mm512_loadu_si512(ptr as *const _);
+        let set = |c: u8| _mm512_set1_epi8(c as i8);
+        let lower = _mm512_or_si512(v, set(0x20));
+        let l = _mm512_cmple_epu8_mask(_mm512_sub_epi8(lower, set(b'a')), set(25));
+        let n = _mm512_cmple_epu8_mask(_mm512_sub_epi8(v, set(b'0')), set(9));
+        let sp = _mm512_cmpeq_epi8_mask(v, set(b' '));
+        let ws = sp | _mm512_cmple_epu8_mask(_mm512_sub_epi8(v, set(9)), set(4));
+        let r = _mm512_cmpeq_epi8_mask(v, set(b'\n')) | _mm512_cmpeq_epi8_mask(v, set(b'\r'));
+        let ctl = _mm512_cmple_epu8_mask(v, set(0x1F)) | _mm512_cmpeq_epi8_mask(v, set(0x7F));
+        let hi = _mm512_movepi8_mask(v);
+        let cont = if hi != 0 { _mm512_cmpeq_epi8_mask(_mm512_and_si512(v, set(0xC0)), set(0x80)) } else { 0 };
+        DsRawMasks { l, n, ws, r, ctl, sp, hi, cont }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,6 +606,59 @@ mod tests {
         for v in 0..=255u8 {
             let buf = [v; 64];
             assert_eq!(unsafe { c.classify(buf.as_ptr()) }, reference(&buf), "byte {v}");
+        }
+    }
+
+    fn reference_ds(bytes: &[u8; 64]) -> DsRawMasks {
+        let mut m = DsRawMasks::default();
+        for (i, &b) in bytes.iter().enumerate() {
+            let bit = 1u64 << i;
+            let set = |f: &mut u64, c: bool| if c { *f |= bit };
+            set(&mut m.l, b.is_ascii_alphabetic());
+            set(&mut m.n, b.is_ascii_digit());
+            set(&mut m.ws, b == b' ' || (9..=13).contains(&b));
+            set(&mut m.r, b == b'\n' || b == b'\r');
+            set(&mut m.ctl, b < 0x20 || b == 0x7F);
+            set(&mut m.sp, b == b' ');
+            set(&mut m.hi, b >= 0x80);
+            set(&mut m.cont, (0x80..0xC0).contains(&b));
+        }
+        if m.hi == 0 {
+            m.cont = 0;
+        }
+        m
+    }
+
+    fn check_ds<C: DsClassifier>(c: C) {
+        let mut seed = 0x1234_5678_9abc_def0u64;
+        for round in 0..20000 {
+            let mut buf = [0u8; 64];
+            for b in buf.iter_mut() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                *b = if round % 3 == 0 { (seed % 128) as u8 } else { seed as u8 };
+            }
+            assert_eq!(unsafe { c.classify_ds(buf.as_ptr()) }, reference_ds(&buf), "buf={buf:?}");
+        }
+        for v in 0..=255u8 {
+            let buf = [v; 64];
+            assert_eq!(unsafe { c.classify_ds(buf.as_ptr()) }, reference_ds(&buf), "byte {v}");
+        }
+    }
+
+    #[test]
+    fn ds_classifiers_match_reference() {
+        check_ds(Scalar);
+        #[cfg(target_arch = "aarch64")]
+        check_ds(Neon);
+        #[cfg(target_arch = "x86_64")]
+        if Backend::Avx2.supported() {
+            check_ds(Avx2);
+        }
+        #[cfg(target_arch = "x86_64")]
+        if Backend::Avx512.supported() {
+            check_ds(Avx512);
         }
     }
 

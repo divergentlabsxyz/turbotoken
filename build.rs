@@ -5,6 +5,11 @@
 //! We take the exact ranges from `regex-syntax` (the same crate that backs the
 //! `regex`/`fancy-regex` engines tiktoken uses) so our classification is
 //! bit-for-bit identical to the reference implementation.
+//!
+//! The DeepSeek-V3 pre-tokenizer has its own classes (`deepseek_tables`).
+//! Hugging Face `tokenizers` runs it with Oniguruma, whose Unicode 16 tables
+//! agree with `regex-syntax`'s for every code point (checked end to end by
+//! `test_every_code_point` in `python/tests/test_deepseek.py`).
 
 use regex_syntax::hir::{Class, HirKind};
 use std::collections::HashMap;
@@ -157,6 +162,164 @@ fn main() {
     )
     .unwrap();
 
+    deepseek_tables(&mut out);
+
     let path = PathBuf::from(env::var("OUT_DIR").unwrap()).join("unicode_tables.rs");
     fs::write(path, out).unwrap();
+}
+
+/// Character classes of the DeepSeek-V3 pre-tokenizer (see `src/deepseek.rs`):
+/// a base class in bits 0-2 and, in bit 3, membership of the CJK/kana set
+/// `[一-龥぀-ゟ゠-ヿ]` its second split isolates.
+fn deepseek_tables(out: &mut String) {
+    const N: usize = 0x110000;
+    // Base classes, as in `src/unicode.rs`. The pattern never tells letters
+    // from marks or punctuation from symbols apart, so those share a class.
+    // General categories are a partition, and `\s` (White_Space) only
+    // overlaps C and Z, so every code point gets exactly one.
+    const C: u8 = 0; // everything else (controls, format, private use, unassigned, ...)
+    const L: u8 = 1; // \p{L} | \p{M}
+    const NUM: u8 = 2; // \p{N}
+    const P: u8 = 3; // \p{P} | \p{S}
+    const W: u8 = 4; // \s other than \r and \n
+    const R: u8 = 5; // \r, \n
+    const K: u8 = 8;
+    let mut cls = vec![C; N];
+    for (pat, c) in [(r"\p{L}", L), (r"\p{M}", L), (r"\p{N}", NUM), (r"\p{P}", P), (r"\p{S}", P)] {
+        for (lo, hi) in class_ranges(pat) {
+            for cp in lo..=hi {
+                assert_eq!(cls[cp as usize], C, "category overlap at {cp:#x}");
+                cls[cp as usize] = c;
+            }
+        }
+    }
+    for (lo, hi) in class_ranges(r"\s") {
+        for cp in lo..=hi {
+            assert_eq!(cls[cp as usize], C, "\\s overlaps a category at {cp:#x}");
+            cls[cp as usize] = if cp == 0x0A || cp == 0x0D { R } else { W };
+        }
+    }
+    for (lo, hi) in [(0x4E00u32, 0x9FA5u32), (0x3040, 0x309F), (0x30A0, 0x30FF)] {
+        for cp in lo..=hi {
+            cls[cp as usize] |= K;
+        }
+    }
+
+    let mut blocks: Vec<[u8; BLOCK]> = Vec::new();
+    let mut seen: HashMap<[u8; BLOCK], u16> = HashMap::new();
+    let mut stage1: Vec<u16> = Vec::with_capacity(N / BLOCK);
+    for chunk in cls.chunks(BLOCK) {
+        let arr: [u8; BLOCK] = chunk.try_into().unwrap();
+        let id = *seen.entry(arr).or_insert_with(|| {
+            blocks.push(arr);
+            (blocks.len() - 1) as u16
+        });
+        stage1.push(id);
+    }
+    // All 2-byte sequences, indexed by cp - 0x80.
+    let ds_2b: Vec<u8> = (0x80..0x800usize).map(|cp| cls[cp]).collect();
+    // 3-byte sequences whose 64 code points sharing (b0, b1) have one class
+    // (0xFF if mixed), indexed by ((b0 & 0x0F) << 6) | (b1 & 0x3F).
+    let mut ds_3b = [0xFFu8; 1024];
+    for (idx, v) in ds_3b.iter_mut().enumerate() {
+        let base = idx << 6;
+        if base < 0x800 || (0xD800..0xE000).contains(&base) {
+            continue;
+        }
+        if cls[base..base + 64].iter().all(|&c| c == cls[base]) {
+            *v = cls[base];
+        }
+    }
+    // Lead bytes 0xC0..=0xFF whose every code point has one class (0xFF if mixed or invalid).
+    let mut ds_lead = [0xFFu8; 64];
+    for b0 in 0xC2..=0xDFusize {
+        let lo = (b0 & 0x1F) << 6;
+        if cls[lo..lo + 64].iter().all(|&c| c == cls[lo]) {
+            ds_lead[b0 - 0xC0] = cls[lo];
+        }
+    }
+    for b0 in 0xE1..=0xEFusize {
+        let lo = (b0 & 0x0F) << 12;
+        if b0 != 0xED && cls[lo..lo + 4096].iter().all(|&c| c == cls[lo]) {
+            ds_lead[b0 - 0xC0] = cls[lo];
+        }
+    }
+    // CJK U+5000..=U+8FFF (leads 0xE5..=0xE8) are all K|L; Hangul and Cyrillic all L.
+    for b0 in [0xE5, 0xE6, 0xE7, 0xE8] {
+        assert_eq!(ds_lead[b0 - 0xC0], K | L);
+    }
+    for b0 in [0xD0, 0xD1, 0xEB, 0xEC] {
+        assert_eq!(ds_lead[b0 - 0xC0], L);
+    }
+    // The SIMD fast path also classifies leads 0xE4 and 0xE9 (the rest of
+    // the common CJK) by their second byte; check what it assumes.
+    let all = |r: std::ops::RangeInclusive<usize>, c: u8| r.clone().all(|cp| cls[cp] == c);
+    assert!(all(0x4000..=0x4DBF, L) && all(0x4DC0..=0x4DFF, P) && all(0x4E00..=0x4FFF, K | L)); // E4 80-B6 / B7 / B8-BF
+    assert!(all(0x9000..=0x9F7F, K | L) && all(0x9FC0..=0x9FFF, L)); // E9 80-BD / BF
+    assert!(all(0xAC00..=0xAFFF, L) && all(0xD000..=0xD77F, L)); // Hangul: EA B0-BF, ED 80-9D
+    // Kana, E3 81-83: K letters but for these (third byte 80; 97 98 9B 9C A0; BB).
+    let kana_exc = [0x3040, 0x3097, 0x3098, 0x309B, 0x309C, 0x30A0, 0x30FB];
+    assert!((0x3040..=0x30FF).all(|cp| cls[cp] & K != 0 && (cls[cp] == K | L) != kana_exc.contains(&cp)));
+    // Fast-path codes: 1 = 2-byte lead of letters, 2 = 3-byte lead of
+    // letters, 3 = 3-byte lead of K letters, 4 = CJK lead classified by the
+    // second byte (0xE4, 0xE9), 5 = kana/Hangul lead classified by the next
+    // bytes (0xE3, 0xEA, 0xED), 0 = anything else (incl. bytes that are not
+    // leads: a NEON `tbl` returns 0 out of range).
+    let ds_lead_fast: Vec<u8> = (0..64)
+        .map(|i| match (0xC0 + i, ds_lead[i]) {
+            (0xE4 | 0xE9, _) => 4,
+            (0xE3 | 0xEA | 0xED, _) => 5,
+            (0xC0..=0xDF, c) if c == L => 1,
+            (0xE0..=0xEF, c) if c == L => 2,
+            (0xE0..=0xEF, c) if c == K | L => 3,
+            _ => 0,
+        })
+        .collect();
+    // The second SIMD pass (`lead_rows` in src/deepseek.rs) over the leads
+    // the first one leaves. Exact letter bitsets (bit cp & 7 of byte
+    // (cp - base) >> 3) of the 2-byte characters (base 0) and of U+0800..U+0FFF
+    // (lead 0xE0: Indic scripts, Thai, Lao, Tibetan, ...); for U+1000..U+1FFF
+    // (lead 0xE1: Myanmar, Georgian, Ethiopic, Khmer, Latin Extended
+    // Additional, Greek Extended, ...) the 32-code-point rows that are all
+    // letters (0xFF).
+    let bitset = |lo: usize, hi: usize| {
+        let mut v = vec![0u8; (hi - lo) / 8];
+        for cp in lo.max(0x80)..hi {
+            if cls[cp] == L {
+                v[(cp - lo) >> 3] |= 1 << (cp & 7);
+            }
+        }
+        v
+    };
+    let (ds_2b_lbits, ds_e0_lbits) = (bitset(0, 0x800), bitset(0x800, 0x1000));
+    let ds_e1_rows: Vec<u8> = (0..128usize).map(|r| if all(0x1000 + r * 32..=0x1000 + r * 32 + 31, L) { 0xFF } else { 0 }).collect();
+    // Vietnamese's letters are rows of letters.
+    assert!(all(0x1E00..=0x1EFF, L));
+
+    let row = |out: &mut String, vals: &[String]| writeln!(out, "    {},", vals.join(",")).unwrap();
+    writeln!(out, "pub static DS_STAGE1: [u16; {}] = [", stage1.len()).unwrap();
+    for r in stage1.chunks(32) {
+        row(out, &r.iter().map(|v| v.to_string()).collect::<Vec<_>>());
+    }
+    writeln!(out, "];").unwrap();
+    writeln!(out, "pub static DS_STAGE2: [u8; {}] = [", blocks.len() * BLOCK).unwrap();
+    for b in &blocks {
+        row(out, &b.iter().map(|v| v.to_string()).collect::<Vec<_>>());
+    }
+    writeln!(out, "];").unwrap();
+    writeln!(out, "pub static DS_2B: [u8; {}] = [", ds_2b.len()).unwrap();
+    for r in ds_2b.chunks(32) {
+        row(out, &r.iter().map(|v| v.to_string()).collect::<Vec<_>>());
+    }
+    writeln!(out, "];").unwrap();
+    writeln!(out, "pub static DS_3B_FAST: [u8; 1024] = [").unwrap();
+    for r in ds_3b.chunks(32) {
+        row(out, &r.iter().map(|v| v.to_string()).collect::<Vec<_>>());
+    }
+    writeln!(out, "];").unwrap();
+    writeln!(out, "pub static DS_LEAD_FAST: [u8; 64] = {:?};", ds_lead_fast).unwrap();
+    for (name, v) in [("DS_2B_LBITS", &ds_2b_lbits), ("DS_E0_LBITS", &ds_e0_lbits), ("DS_E1_ROWS", &ds_e1_rows)] {
+        writeln!(out, "#[allow(dead_code)]\npub static {name}: [u8; {}] = {:?};", v.len(), v).unwrap();
+    }
+    writeln!(out, "pub static DS_ASCII: [u8; 128] = {:?};", &cls[..128]).unwrap();
 }

@@ -311,7 +311,7 @@ def test_single_tokens(enc, ref):
 
 def test_module(enc):
     assert turbotoken.get_encoding("r50k_base").encode("hi") == enc.encode("hi")
-    assert turbotoken.list_encoding_names() == ["gpt2", "r50k_base"]
+    assert turbotoken.list_encoding_names() == ["gpt2", "r50k_base", "deepseek_v3"]
     with pytest.raises(ValueError):
         turbotoken.get_encoding("cl100k_base")
     assert pickle.loads(pickle.dumps(enc)).encode("pickled") == enc.encode("pickled")

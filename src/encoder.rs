@@ -26,10 +26,11 @@
 use crate::bpe::{SMALL_MAX, bpe_large, bpe_small};
 use crate::classify::{Backend, Classifier, Scalar};
 use crate::cache::{
-    Bucket, CACHE_MAX_LEN, INLINE_TOKS, PieceCache, Probe, Table, cache_hash, pack_value, prefetch_l1, prefetch_l2,
-    unpack_into,
+    Bucket, CACHE_MAX_LEN, INLINE_TOKS, MAX_CACHED_ID, PieceCache, Probe, Table, cache_hash, pack_value, prefetch_l1,
+    prefetch_l2, unpack_into,
 };
 use crate::table::{LongTable, MAX_INLINE, NOT_FOUND, PairTable, PerfectTable, hash_bytes, hash_key, key_fast, key_from_slice};
+use crate::deepseek;
 use crate::unicode::{CLS_L, CLS_N, CLS_O, UNI_LEAD_ALL_L, class_nonascii_valid, class_of, decode_utf8};
 use crate::vocab::{self, Vocab};
 use std::cell::RefCell;
@@ -680,19 +681,21 @@ struct BatchKey([u64; 2]);
 
 /// Pre-tokens longer than [`CACHE_MAX_LEN`] bytes or encoding to more than
 /// [`INLINE_TOKS`] tokens: thread-local open-addressed table backed by a single
-/// contiguous arena storing `(byte_len: u16, tok_len: u16, bytes, u16 tokens)`
+/// contiguous arena storing `(byte_len: u16, tok_len: u16, bytes, tokens)`
 /// back-to-back so a lookup touches one cache line with inline compare/copy.
+/// Tokens are u16, or u32 for vocabularies with ids past 0xFFFF (`wide`).
 struct LongCache {
     /// Open-addressed `(hash, arena_offset)`; `u32::MAX` = empty slot.
     slots: Vec<(u64, u32)>,
     mask: usize,
     count: usize,
     arena: Vec<u8>,
+    wide: bool,
 }
 
-impl Default for LongCache {
-    fn default() -> Self {
-        LongCache { slots: Vec::new(), mask: 0, count: 0, arena: Vec::new() }
+impl LongCache {
+    fn new(wide: bool) -> Self {
+        LongCache { slots: Vec::new(), mask: 0, count: 0, arena: Vec::new(), wide }
     }
 }
 
@@ -757,10 +760,15 @@ impl LongCache {
                     let bl = core::ptr::read_unaligned(hdr as *const u16) as usize;
                     if bl == plen && bytes_eq_inline(hdr.add(4), p.as_ptr(), bl) {
                         let tl = core::ptr::read_unaligned(hdr.add(2) as *const u16) as usize;
-                        let tsrc = hdr.add(4 + bl) as *const u16;
                         out.reserve(tl);
                         let old = out.len();
                         let dst = out.as_mut_ptr().add(old);
+                        if self.wide {
+                            core::ptr::copy_nonoverlapping(hdr.add(4 + bl), dst as *mut u8, tl * 4);
+                            out.set_len(old + tl);
+                            return true;
+                        }
+                        let tsrc = hdr.add(4 + bl) as *const u16;
                         let mut j = 0usize;
                         #[cfg(target_arch = "aarch64")]
                         {
@@ -816,7 +824,7 @@ impl LongCache {
         if p.len() > u16::MAX as usize || toks.len() > u16::MAX as usize {
             return;
         }
-        let need = 4 + p.len() + toks.len() * 2;
+        let need = 4 + p.len() + toks.len() * if self.wide { 4 } else { 2 };
         if self.arena.len() + need > Self::MAX_ARENA {
             self.slots.fill((0, Self::EMPTY));
             self.count = 0;
@@ -831,7 +839,11 @@ impl LongCache {
         self.arena.extend_from_slice(&(toks.len() as u16).to_ne_bytes());
         self.arena.extend_from_slice(p);
         for &t in toks {
-            self.arena.extend_from_slice(&(t as u16).to_ne_bytes());
+            if self.wide {
+                self.arena.extend_from_slice(&t.to_ne_bytes());
+            } else {
+                self.arena.extend_from_slice(&(t as u16).to_ne_bytes());
+            }
         }
         let mask = self.mask;
         let mut idx = (h as usize) & mask;
@@ -876,13 +888,13 @@ pub(crate) struct Local {
 }
 
 impl Local {
-    fn new(owner: usize) -> Self {
+    fn new(owner: usize, wide: bool) -> Self {
         Local {
             owner,
             scratch: Scratch {
                 toks: [0; SMALL_MAX],
                 ranks: [0; SMALL_MAX],
-                long: LongCache::default(),
+                long: LongCache::new(wide),
                 pending: 0,
                 cache: core::ptr::null(),
             },
@@ -930,7 +942,80 @@ impl DocBatch {
 }
 
 
-/// A GPT-2 / r50k_base byte-level BPE tokenizer.
+/// The split pattern a [`Tokenizer`]'s pre-tokenizer implements.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pretokenizer {
+    /// GPT-2 / r50k_base: `'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+`.
+    Gpt2,
+    /// DeepSeek-V3 (and V3.1, V3.2, R1, V4): see [`crate::reference::pretokenize_deepseek_reference`].
+    DeepSeekV3,
+}
+
+/// Special (added) tokens, matched leftmost-longest like Hugging Face's
+/// added vocabulary.
+struct Specials {
+    list: Vec<(Vec<u8>, u32)>,
+    /// Distinct token lengths, longest first, each with its tokens.
+    by_len: Vec<(usize, HashMap<Vec<u8>, u32>)>,
+    /// Distinct first bytes.
+    firsts: Vec<u8>,
+    first: [bool; 256],
+}
+
+impl Specials {
+    fn new(list: Vec<(Vec<u8>, u32)>) -> Self {
+        let mut by_len: Vec<(usize, HashMap<Vec<u8>, u32>)> = Vec::new();
+        let mut first = [false; 256];
+        for (b, id) in &list {
+            assert!(!b.is_empty(), "empty special token");
+            assert!(std::str::from_utf8(b).is_ok(), "special tokens must be UTF-8");
+            first[b[0] as usize] = true;
+            match by_len.iter_mut().find(|(l, _)| *l == b.len()) {
+                Some((_, m)) => {
+                    assert!(m.insert(b.clone(), *id).is_none(), "duplicate special token");
+                }
+                None => by_len.push((b.len(), HashMap::from([(b.clone(), *id)]))),
+            }
+        }
+        by_len.sort_by_key(|(l, _)| std::cmp::Reverse(*l));
+        let firsts = (0..=255u8).filter(|&b| first[b as usize]).collect();
+        Specials { list, by_len, firsts, first }
+    }
+
+    /// The leftmost-longest special token in `text[from..]` that `allowed`
+    /// accepts: (start, length, id).
+    fn find(&self, text: &[u8], from: usize, allowed: &dyn Fn(u32) -> bool) -> Option<(usize, usize, u32)> {
+        let hay = &text[from..];
+        let at = |i: usize| {
+            self.by_len.iter().find_map(|(len, m)| {
+                let id = *m.get(hay.get(i..i + len)?)?;
+                allowed(id).then_some((from + i, *len, id))
+            })
+        };
+        match self.firsts.as_slice() {
+            [] => None,
+            [a] => memchr::memchr_iter(*a, hay).find_map(at),
+            [a, b] => memchr::memchr2_iter(*a, *b, hay).find_map(at),
+            [a, b, c] => memchr::memchr3_iter(*a, *b, *c, hay).find_map(at),
+            _ => (0..hay.len()).filter(|&i| self.first[hay[i] as usize]).find_map(at),
+        }
+    }
+}
+
+/// What a [`Tokenizer`] is built from.
+pub(crate) struct Spec {
+    /// Mergeable tokens: (id, bytes). Every byte must be one.
+    pub tokens: Vec<(u32, Vec<u8>)>,
+    /// Hugging Face-style merges `(left, right, merged)`: only these pairs
+    /// merge, in increasing order of the merged token's id (which must be
+    /// the order of the merge list). `None` means tiktoken's rule: every
+    /// split of a token into two tokens is a merge, ranked by the token's id.
+    pub merges: Option<Vec<(u32, u32, u32)>>,
+    pub special: Vec<(Vec<u8>, u32)>,
+    pub pretok: Pretokenizer,
+}
+
+/// A byte-level BPE tokenizer: GPT-2 (r50k_base) or DeepSeek-V3.
 pub struct Tokenizer {
     id: usize,
     /// Perfect hash over all tokens of <= 16 bytes.
@@ -945,8 +1030,12 @@ pub struct Tokenizer {
     /// Every token BPE-encodes to itself (enables whole-segment shortcuts).
     tokens_stable: bool,
     pub(crate) vocab: Vocab,
-    n_mergeable: usize,
-    special: Vec<(Vec<u8>, u32)>,
+    /// Ids of the special tokens, sorted.
+    special_ids: Vec<u32>,
+    special: Specials,
+    pretok: Pretokenizer,
+    /// Some token id exceeds 0xFFFF (cache values then carry 17-bit ids).
+    pub(crate) wide: bool,
     backend: Backend,
 }
 
@@ -1013,31 +1102,37 @@ impl BatchSink<'_, '_> {
     /// Encode the `ns - 1` complete pieces buffered in `starts`.
     #[inline(never)]
     fn process(&mut self, tok: &Tokenizer, text: &[u8]) {
+        if tok.wide { self.process_w::<true>(tok, text) } else { self.process_w::<false>(tok, text) }
+    }
+
+    /// `WIDE`: token ids may exceed 16 bits (see [`crate::cache`]).
+    #[inline(always)]
+    fn process_w<const WIDE: bool>(&mut self, tok: &Tokenizer, text: &[u8]) {
         #[cfg(target_arch = "x86_64")]
         match tok.backend {
-            Backend::Avx512 => unsafe { self.process_avx512(tok, text) },
-            Backend::Avx2 => unsafe { self.process_avx2(tok, text) },
-            _ => self.process_generic(tok, text),
+            Backend::Avx512 => unsafe { self.process_avx512::<WIDE>(tok, text) },
+            Backend::Avx2 => unsafe { self.process_avx2::<WIDE>(tok, text) },
+            _ => self.process_generic::<WIDE>(tok, text),
         }
         #[cfg(not(target_arch = "x86_64"))]
-        self.process_generic(tok, text);
+        self.process_generic::<WIDE>(tok, text);
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx2,bmi1,bmi2,popcnt,lzcnt")]
-    unsafe fn process_avx512(&mut self, tok: &Tokenizer, text: &[u8]) {
-        self.process_impl(tok, text, |half, kptr, dst| Table::probe_half_avx512(half, kptr, dst));
+    unsafe fn process_avx512<const WIDE: bool>(&mut self, tok: &Tokenizer, text: &[u8]) {
+        self.process_impl(tok, text, |half, kptr, dst| Table::probe_half_avx512::<WIDE>(half, kptr, dst));
     }
 
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2,bmi1,bmi2,popcnt,lzcnt")]
-    unsafe fn process_avx2(&mut self, tok: &Tokenizer, text: &[u8]) {
-        self.process_impl(tok, text, |half, kptr, dst| Table::probe_half_avx2(half, kptr, dst));
+    unsafe fn process_avx2<const WIDE: bool>(&mut self, tok: &Tokenizer, text: &[u8]) {
+        self.process_impl(tok, text, |half, kptr, dst| Table::probe_half_avx2::<WIDE>(half, kptr, dst));
     }
 
     #[inline(always)]
-    fn process_generic(&mut self, tok: &Tokenizer, text: &[u8]) {
-        unsafe { self.process_impl(tok, text, |half, kptr, dst| Table::probe_half(half, kptr, dst)) };
+    fn process_generic<const WIDE: bool>(&mut self, tok: &Tokenizer, text: &[u8]) {
+        unsafe { self.process_impl(tok, text, |half, kptr, dst| Table::probe_half::<WIDE>(half, kptr, dst)) };
     }
 
     #[inline(always)]
@@ -1179,10 +1274,67 @@ impl Tokenizer {
         Self::from_ranks(tokens, vec![(vocab::ENDOFTEXT.as_bytes().to_vec(), vocab::ENDOFTEXT_ID)])
     }
 
-    /// Build from a dense rank table (rank == token id) plus special tokens.
+    /// Build the DeepSeek-V3 tokenizer: 127,997 mergeable tokens (ids 3 to
+    /// 127,999) and the 818 added tokens of `deepseek-ai/DeepSeek-V3`
+    /// (`<｜begin▁of▁sentence｜>` = 0, `<｜end▁of▁sentence｜>` = 1, ...).
+    /// Output is identical to Hugging Face `tokenizers` with that
+    /// checkpoint's `tokenizer.json` (and `add_special_tokens=False`).
+    ///
+    /// DeepSeek-V3.1, V3.2, R1 and V4 use the same BPE and pre-tokenizer;
+    /// only some of their added tokens differ (see
+    /// [`Tokenizer::new_deepseek_v3_with_added_tokens`]).
+    pub fn new_deepseek_v3() -> Self {
+        let f = vocab::parse_bpe(vocab::DEEPSEEK_V3);
+        Self::build(Spec { tokens: f.tokens, merges: Some(f.merges), special: f.added, pretok: Pretokenizer::DeepSeekV3 })
+    }
+
+    /// [`Tokenizer::new_deepseek_v3`] with other added tokens, for later
+    /// DeepSeek checkpoints (same BPE, some different added tokens). Each
+    /// `(content, id)` replaces DeepSeek-V3's added token with that id or that
+    /// content, or adds one; ids above 128,814 left out up to the largest one
+    /// given get placeholders (`<｜place▁holder▁no▁{id - 128000}｜>`, like
+    /// V3's). Pass a checkpoint's `tokenizer.json` `added_tokens` as is, or
+    /// just the ones that changed:
+    ///
+    /// ```
+    /// // DeepSeek-R1: V3's added tokens with <think> and </think> at 128798-9.
+    /// let r1 = turbotoken::Tokenizer::new_deepseek_v3_with_added_tokens(&[("<think>", 128798), ("</think>", 128799)]);
+    /// assert_eq!(r1.encode_with_special("<｜Assistant｜><think>"), [128804, 128798]);
+    /// ```
+    ///
+    /// # Panics
+    /// If an id collides with a mergeable token (3..=127999) or the ids are
+    /// not dense.
+    pub fn new_deepseek_v3_with_added_tokens(added: &[(&str, u32)]) -> Self {
+        let f = vocab::parse_bpe(vocab::DEEPSEEK_V3);
+        let ids: std::collections::HashSet<u32> = added.iter().map(|&(_, id)| id).collect();
+        let contents: std::collections::HashSet<&[u8]> = added.iter().map(|&(s, _)| s.as_bytes()).collect();
+        let mut special: Vec<(Vec<u8>, u32)> =
+            f.added.into_iter().filter(|(b, id)| !ids.contains(id) && !contents.contains(b.as_slice())).collect();
+        special.extend(added.iter().map(|&(s, id)| (s.as_bytes().to_vec(), id)));
+        let have: std::collections::HashSet<u32> = special.iter().map(|&(_, id)| id).collect();
+        let max = special.iter().map(|&(_, id)| id).max().unwrap_or(0);
+        for id in 128_815..=max {
+            if !have.contains(&id) {
+                special.push((format!("<｜place▁holder▁no▁{}｜>", id - 128_000).into_bytes(), id));
+            }
+        }
+        Self::build(Spec { tokens: f.tokens, merges: Some(f.merges), special, pretok: Pretokenizer::DeepSeekV3 })
+    }
+
+    /// Build from a dense rank table (rank == token id) plus special tokens,
+    /// with tiktoken's BPE rule and the GPT-2 pre-tokenizer.
     pub fn from_ranks(tokens: Vec<Vec<u8>>, special: Vec<(Vec<u8>, u32)>) -> Self {
-        assert!(tokens.len() < 0xFFFF, "this tokenizer stores ids in 16 bits");
-        let map: HashMap<&[u8], u32> = tokens.iter().enumerate().map(|(i, t)| (t.as_slice(), i as u32)).collect();
+        let tokens = tokens.into_iter().enumerate().map(|(i, t)| (i as u32, t)).collect();
+        Self::build(Spec { tokens, merges: None, special, pretok: Pretokenizer::Gpt2 })
+    }
+
+    pub(crate) fn build(spec: Spec) -> Self {
+        let Spec { tokens, merges, special, pretok } = spec;
+        let max_id = tokens.iter().map(|&(id, _)| id).max().expect("no tokens");
+        assert!(max_id <= MAX_CACHED_ID, "token ids must be below {}", MAX_CACHED_ID + 1);
+        let wide = max_id >= 0xFFFF;
+        let map: HashMap<&[u8], u32> = tokens.iter().map(|(i, t)| (t.as_slice(), *i)).collect();
         assert_eq!(map.len(), tokens.len(), "duplicate tokens");
 
         let mut byte_tok = [0u32; 256];
@@ -1191,29 +1343,36 @@ impl Tokenizer {
         }
 
         let pieces = PerfectTable::build(
-            tokens.iter().enumerate().filter(|(_, t)| t.len() <= MAX_INLINE).map(|(i, t)| (t.as_slice(), i as u32)),
+            tokens.iter().filter(|(_, t)| t.len() <= MAX_INLINE).map(|(i, t)| (t.as_slice(), *i)),
         );
-        let long = LongTable::build(
-            tokens
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.len() > MAX_INLINE)
-                .map(|(i, t)| (t.as_slice(), i as u32)),
-        );
+        let long = LongTable::build(tokens.iter().filter(|(_, t)| t.len() > MAX_INLINE).map(|(i, t)| (t.as_slice(), *i)));
 
-        // Every (a, b) whose concatenation is a token, under any split.
-        let mut pairs = Vec::new();
-        for (id, t) in tokens.iter().enumerate() {
-            for k in 1..t.len() {
-                if let (Some(&a), Some(&b)) = (map.get(&t[..k]), map.get(&t[k..])) {
-                    pairs.push((a, b, id as u32));
+        let pairs = match &merges {
+            Some(m) => {
+                let bytes: HashMap<u32, &[u8]> = tokens.iter().map(|(i, t)| (*i, t.as_slice())).collect();
+                for &(a, b, id) in m {
+                    let cat = [bytes[&a], bytes[&b]].concat();
+                    assert_eq!(cat, bytes[&id], "merge ({a}, {b}) does not make token {id}");
                 }
+                m.clone()
             }
-        }
+            None => {
+                // Every (a, b) whose concatenation is a token, under any split.
+                let mut pairs = Vec::new();
+                for (id, t) in &tokens {
+                    for k in 1..t.len() {
+                        if let (Some(&a), Some(&b)) = (map.get(&t[..k]), map.get(&t[k..])) {
+                            pairs.push((a, b, *id));
+                        }
+                    }
+                }
+                pairs
+            }
+        };
         let pairs = PairTable::build(&pairs, &byte_tok);
 
         let mut join = Box::new([0u64; 1024]);
-        for t in &tokens {
+        for (_, t) in &tokens {
             for w in t.windows(2) {
                 let i = ((w[0] as usize) << 8) | w[1] as usize;
                 join[i >> 6] |= 1 << (i & 63);
@@ -1225,39 +1384,47 @@ impl Tokenizer {
             let mut toks = [0u32; SMALL_MAX];
             let mut ranks = [0u32; SMALL_MAX];
             let mut big = Vec::new();
-            tokens.iter().enumerate().all(|(id, t)| {
+            tokens.iter().all(|(id, t)| {
                 if t.len() < 2 {
                     true
                 } else if t.len() <= SMALL_MAX {
                     let m = bpe_small(&pairs, &byte_tok, t, &mut toks, &mut ranks);
-                    m == 1 && toks[0] == id as u32
+                    m == 1 && toks[0] == *id
                 } else {
                     big.clear();
                     bpe_large(&pairs, &byte_tok, t, &mut big);
-                    big == [id as u32]
+                    big == [*id]
                 }
             })
         };
+        // With a merge list, a piece that is a token is still BPE-encoded
+        // (Hugging Face's `ignore_merges = false`), which equals the token
+        // only if every token is stable; the encoder looks whole pieces up.
+        assert!(merges.is_none() || tokens_stable, "unsupported vocabulary: some token does not BPE-encode to itself");
 
         let preload: Vec<(u64, u64, u64, u64)> = tokens
             .iter()
-            .enumerate()
             .filter(|(_, t)| (1..=CACHE_MAX_LEN).contains(&t.len()))
             .map(|(i, t)| {
                 let (k0, k1) = key_from_slice(t);
-                let (w2, w3) = pack_value(&[i as u32]);
+                let (w2, w3) = pack_value(&[*i]);
                 (!k0, k1 | ((t.len() as u64) << 56), w2, w3)
             })
             .collect();
         let cache = PieceCache::new(&preload);
 
-        let n_mergeable = tokens.len();
-        let mut all = tokens;
-        for (bytes, id) in &special {
-            assert_eq!(*id as usize, all.len(), "special tokens must follow the mergeable ranks");
-            all.push(bytes.clone());
+        // Decoding table over all ids, which must be 0..n without gaps.
+        let n_vocab = tokens.len() + special.len();
+        let mut all: Vec<Option<Vec<u8>>> = vec![None; n_vocab];
+        for (id, b) in tokens.into_iter().chain(special.iter().cloned().map(|(b, id)| (id, b))) {
+            let slot = all.get_mut(id as usize).unwrap_or_else(|| panic!("token ids must be 0..{n_vocab} without gaps"));
+            assert!(slot.is_none(), "token id {id} used twice");
+            *slot = Some(b);
         }
+        let all: Vec<Vec<u8>> = all.into_iter().map(Option::unwrap).collect();
         let vocab = Vocab::new(&all);
+        let mut special_ids: Vec<u32> = special.iter().map(|&(_, id)| id).collect();
+        special_ids.sort_unstable();
 
         Tokenizer {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
@@ -1269,8 +1436,10 @@ impl Tokenizer {
             join,
             tokens_stable,
             vocab,
-            n_mergeable,
-            special,
+            special_ids,
+            special: Specials::new(special),
+            pretok,
+            wide,
             backend: Backend::detect(),
         }
     }
@@ -1279,6 +1448,21 @@ impl Tokenizer {
     pub fn gpt2() -> &'static Tokenizer {
         static T: std::sync::OnceLock<Tokenizer> = std::sync::OnceLock::new();
         T.get_or_init(Tokenizer::new_gpt2)
+    }
+
+    /// The process-wide shared DeepSeek-V3 tokenizer (see [`Tokenizer::new_deepseek_v3`]).
+    pub fn deepseek_v3() -> &'static Tokenizer {
+        static T: std::sync::OnceLock<Tokenizer> = std::sync::OnceLock::new();
+        T.get_or_init(Tokenizer::new_deepseek_v3)
+    }
+
+    pub fn pretokenizer(&self) -> Pretokenizer {
+        self.pretok
+    }
+
+    /// The special (added) tokens as `(bytes, id)`.
+    pub fn special_tokens(&self) -> &[(Vec<u8>, u32)] {
+        &self.special.list
     }
 
     pub fn backend(&self) -> Backend {
@@ -1370,7 +1554,7 @@ impl Tokenizer {
         P.get_or_init(|| crate::table::PerfectPairs::build(&self.pairs.entries()))
     }
 
-    /// Whether every token BPE-encodes to itself (true for GPT-2).
+    /// Whether every token BPE-encodes to itself (true for GPT-2 and DeepSeek-V3).
     pub fn tokens_stable(&self) -> bool {
         self.tokens_stable
     }
@@ -1384,14 +1568,25 @@ impl Tokenizer {
     /// Pre-tokenize `text` into `sink`. With `CHECK`, returns whether `text`
     /// is valid UTF-8 (any bytes are fine); without, `text` must be UTF-8.
     unsafe fn run<S: Sink, const CHECK: bool>(&self, text: &[u8], sink: &mut S) -> bool {
-        match self.backend {
-            #[cfg(target_arch = "aarch64")]
-            Backend::Neon => pretokenize_neon::<S, CHECK>(self, text, sink),
-            #[cfg(target_arch = "x86_64")]
-            Backend::Avx512 => run_avx512::<S, CHECK>(self, text, sink),
-            #[cfg(target_arch = "x86_64")]
-            Backend::Avx2 => run_avx2::<S, CHECK>(self, text, sink),
-            _ => pretokenize::<_, S, CHECK>(Scalar, self, text, sink),
+        match self.pretok {
+            Pretokenizer::Gpt2 => match self.backend {
+                #[cfg(target_arch = "aarch64")]
+                Backend::Neon => pretokenize_neon::<S, CHECK>(self, text, sink),
+                #[cfg(target_arch = "x86_64")]
+                Backend::Avx512 => run_avx512::<S, CHECK>(self, text, sink),
+                #[cfg(target_arch = "x86_64")]
+                Backend::Avx2 => run_avx2::<S, CHECK>(self, text, sink),
+                _ => pretokenize::<_, S, CHECK>(Scalar, self, text, sink),
+            },
+            Pretokenizer::DeepSeekV3 => match self.backend {
+                #[cfg(target_arch = "aarch64")]
+                Backend::Neon => deepseek::pretokenize::<_, S, CHECK>(crate::classify::Neon, self, text, sink),
+                #[cfg(target_arch = "x86_64")]
+                Backend::Avx512 => deepseek::run_avx512::<S, CHECK>(self, text, sink),
+                #[cfg(target_arch = "x86_64")]
+                Backend::Avx2 => deepseek::run_avx2::<S, CHECK>(self, text, sink),
+                _ => deepseek::pretokenize::<_, S, CHECK>(Scalar, self, text, sink),
+            },
         }
     }
 
@@ -1402,7 +1597,7 @@ impl Tokenizer {
             let local = match slot.as_mut() {
                 Some(l) if l.owner == self.id => l,
                 _ => {
-                    *slot = Some(Local::new(self.id));
+                    *slot = Some(Local::new(self.id, self.wide));
                     slot.as_mut().unwrap()
                 }
             };
@@ -1410,7 +1605,7 @@ impl Tokenizer {
         });
         match r {
             Ok(Some(r)) => r,
-            _ => (f.take().unwrap())(&mut Local::new(self.id)),
+            _ => (f.take().unwrap())(&mut Local::new(self.id, self.wide)),
         }
     }
 
@@ -1633,26 +1828,34 @@ impl Tokenizer {
     }
 
     /// Encode, recognising special tokens (`<|endoftext|>`) anywhere in `text`.
-    /// Equivalent to tiktoken's `encode(text, allowed_special="all")`.
+    /// Equivalent to tiktoken's `encode(text, allowed_special="all")`, and to
+    /// Hugging Face's `encode(text, add_special_tokens=False)` (which always
+    /// splits out added tokens, leftmost-longest).
     pub fn encode_with_special(&self, text: &str) -> Vec<u32> {
+        self.encode_with_allowed_special(text, &|_| true)
+    }
+
+    /// Encode, recognising the special tokens whose id `allowed` accepts;
+    /// any others are ordinary text.
+    pub fn encode_with_allowed_special(&self, text: &str, allowed: &dyn Fn(u32) -> bool) -> Vec<u32> {
         let mut out = Vec::new();
         let bytes = text.as_bytes();
         let mut seg = 0;
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'<' {
-                if let Some((s, id)) = self.special.iter().find(|(s, _)| bytes[i..].starts_with(s)) {
-                    unsafe { self.encode_bytes_into(&bytes[seg..i], &mut out) };
-                    out.push(*id);
-                    i += s.len();
-                    seg = i;
-                    continue;
-                }
-            }
-            i += 1;
+        // SAFETY (both calls): special tokens are whole UTF-8 strings, so the
+        // segments between them are char boundaries of `text`.
+        while let Some((i, len, id)) = self.special.find(bytes, seg, allowed) {
+            unsafe { self.encode_bytes_into(&bytes[seg..i], &mut out) };
+            out.push(id);
+            seg = i + len;
         }
         unsafe { self.encode_bytes_into(&bytes[seg..], &mut out) };
         out
+    }
+
+    /// The first special token in `text` whose id `allowed` accepts, as
+    /// (start byte, length, id); leftmost-longest, like the encoders.
+    pub fn find_special(&self, text: &str, allowed: &dyn Fn(u32) -> bool) -> Option<(usize, usize, u32)> {
+        self.special.find(text.as_bytes(), 0, allowed)
     }
 
     /// Number of tokens `encode_ordinary(text)` would produce.
@@ -1738,7 +1941,7 @@ impl Tokenizer {
     }
 
     pub fn is_special(&self, id: u32) -> bool {
-        id as usize >= self.n_mergeable
+        self.special_ids.binary_search(&id).is_ok()
     }
 
     // -- piece emission -----------------------------------------------------
